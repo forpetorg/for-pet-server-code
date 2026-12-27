@@ -1,31 +1,43 @@
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { FieldValue, getFirestore, type Firestore } from "firebase-admin/firestore";
 
-const MAX_BATCH_WRITES = 400;
-
 export async function backfillLegacyProviders(
   db: Firestore,
-): Promise<{ scanned: number; updated: number }> {
+): Promise<{ scanned: number; updated: number; skipped: number }> {
   const snap = await db.collection("providers").get();
-  const candidates = snap.docs.filter((doc) => {
-    const status = doc.get("approvalStatus");
-    return typeof status !== "string" || status.trim().length === 0;
-  });
+  let updated = 0;
+  let skipped = 0;
 
-  for (let i = 0; i < candidates.length; i += MAX_BATCH_WRITES) {
-    const batch = db.batch();
-    const chunk = candidates.slice(i, i + MAX_BATCH_WRITES);
-    for (const doc of chunk) {
-      batch.update(doc.ref, {
-        approvalStatus: "approved",
-        verificationSubmitted: true,
+  for (const candidate of snap.docs) {
+    const didUpdate = await db.runTransaction(async (tx) => {
+      const freshSnap = await tx.get(candidate.ref);
+      if (!freshSnap.exists) return false;
+      const status = freshSnap.get("approvalStatus");
+      // Never overwrite an explicit status (including a concurrent admin rejection).
+      if (typeof status === "string" && status.trim().length > 0) return false;
+
+      const verificationSnap = await tx.get(
+        candidate.ref.collection("private").doc("verification"),
+      );
+      const hasVerification = verificationSnap.exists;
+
+      tx.update(freshSnap.ref, {
+        approvalStatus: "pending",
+        isActive: false,
+        verificationSubmitted: hasVerification,
         updatedAt: FieldValue.serverTimestamp(),
       });
+      return true;
+    });
+
+    if (didUpdate) {
+      updated += 1;
+    } else {
+      skipped += 1;
     }
-    await batch.commit();
   }
 
-  return { scanned: snap.size, updated: candidates.length };
+  return { scanned: snap.size, updated, skipped };
 }
 
 function initAdminForCli() {
@@ -47,8 +59,10 @@ if (require.main === module) {
   initAdminForCli();
   const db = getFirestore();
   backfillLegacyProviders(db)
-    .then(({ scanned, updated }) => {
-      console.log(`Provider backfill complete: scanned=${scanned}, updated=${updated}`);
+    .then(({ scanned, updated, skipped }) => {
+      console.log(
+        `Provider backfill complete: scanned=${scanned}, updated=${updated}, skipped=${skipped}`,
+      );
       process.exit(0);
     })
     .catch((err) => {

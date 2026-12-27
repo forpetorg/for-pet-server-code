@@ -84,7 +84,7 @@ export function createApp(deps: AppDeps): Express {
   app.use(express.json({ limit: "64kb" }));
 
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();
-  function checkRateLimit(key: string) {
+  function checkRateLimit(key: string, maxRequests = rateLimitMax) {
     const now = nowMs();
     const entry = rateBuckets.get(key);
     if (!entry || now >= entry.resetAt) {
@@ -97,7 +97,7 @@ export function createApp(deps: AppDeps): Express {
       return;
     }
     entry.count += 1;
-    if (entry.count > rateLimitMax) {
+    if (entry.count > maxRequests) {
       throw new ApiError(
         429,
         "resource-exhausted",
@@ -140,35 +140,42 @@ export function createApp(deps: AppDeps): Express {
         );
       if (docs.length === 0) return;
 
-      const response = await sendMulticast({
-        tokens: docs.map((d) => d.token),
-        notification: { title, body },
-        data: {
-          title,
-          body,
-          channelId,
-          ...(bookingId ? { bookingId } : {}),
-          ...(extraData ?? {}),
-        },
-        android: {
-          priority: "high",
-          notification: {
-            channelId,
-            icon: "ic_stat_forpet",
-          },
-        },
-      });
+      const chunks: Array<typeof docs> = [];
+      for (let i = 0; i < docs.length; i += 500) {
+        chunks.push(docs.slice(i, i + 500));
+      }
 
       const staleRefs: DocumentReference[] = [];
-      response.responses.forEach((res, idx) => {
-        const code = res.error?.code;
-        if (
-          code === "messaging/registration-token-not-registered" ||
-          code === "messaging/invalid-registration-token"
-        ) {
-          staleRefs.push(docs[idx].ref);
-        }
-      });
+      for (const batchDocs of chunks) {
+        const response = await sendMulticast({
+          tokens: batchDocs.map((d) => d.token),
+          notification: { title, body },
+          data: {
+            title,
+            body,
+            channelId,
+            ...(bookingId ? { bookingId } : {}),
+            ...(extraData ?? {}),
+          },
+          android: {
+            priority: "high",
+            notification: {
+              channelId,
+              icon: "ic_stat_forpet",
+            },
+          },
+        });
+
+        response.responses.forEach((res, idx) => {
+          const code = res.error?.code;
+          if (
+            code === "messaging/registration-token-not-registered" ||
+            code === "messaging/invalid-registration-token"
+          ) {
+            staleRefs.push(batchDocs[idx].ref);
+          }
+        });
+      }
       if (staleRefs.length > 0) {
         await commitInChunks(staleRefs.map((ref) => (batch) => batch.delete(ref)));
       }
@@ -189,7 +196,20 @@ export function createApp(deps: AppDeps): Express {
     let decoded: AuthTokenClaims;
     try {
       decoded = await verifyIdToken(idToken, true);
-    } catch {
+    } catch (err: unknown) {
+      const code = (err as { code?: string } | null)?.code || "";
+      if (
+        code === "auth/internal-error" ||
+        code === "auth/network-request-failed" ||
+        code === "app/network-error" ||
+        code === "unavailable"
+      ) {
+        throw new ApiError(
+          503,
+          "unavailable",
+          "Authentication service is temporarily unavailable. Please try again.",
+        );
+      }
       throw new ApiError(401, "unauthenticated", "Session expired. Please sign in again.");
     }
     if (!decoded || typeof decoded.uid !== "string" || decoded.uid.length === 0) {
@@ -207,9 +227,9 @@ export function createApp(deps: AppDeps): Express {
     return async (req: Request, res: Response) => {
       try {
         const ipKey = req.ip || "unknown";
-        checkRateLimit(`ip:${ipKey}`);
+        checkRateLimit(`ip:${ipKey}`, rateLimitMax * 4);
         const authCtx = await requireAuthContext(req);
-        checkRateLimit(`uid:${authCtx.uid}`);
+        checkRateLimit(`uid:${authCtx.uid}`, rateLimitMax);
         const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<
           string,
           unknown
@@ -279,6 +299,15 @@ export function createApp(deps: AppDeps): Express {
       const petId = requireNonEmptyString(data.petId, "petId");
       const rawNote = typeof data.note === "string" ? data.note.trim() : "";
       const ownerNote = rawNote.slice(0, 300);
+      const expectedPriceInr =
+        typeof data.expectedPriceInr === "number" && Number.isFinite(data.expectedPriceInr)
+          ? data.expectedPriceInr
+          : null;
+      const expectedDurationMinutes =
+        typeof data.expectedDurationMinutes === "number" &&
+        Number.isFinite(data.expectedDurationMinutes)
+          ? Math.round(data.expectedDurationMinutes)
+          : null;
 
       if (providerUid.startsWith("example-")) {
         throw new ApiError(400, "failed-precondition", "Example listings cannot be booked.");
@@ -288,6 +317,7 @@ export function createApp(deps: AppDeps): Express {
       }
 
       const userRef = db.collection("users").doc(ownerUid);
+      const configRef = db.collection("appConfig").doc("global");
       const petRef = userRef.collection("pets").doc(petId);
       const providerRef = db.collection("providers").doc(providerUid);
       const serviceRef = providerRef.collection("services").doc(serviceId);
@@ -295,13 +325,23 @@ export function createApp(deps: AppDeps): Express {
       const bookingRef = db.collection("bookings").doc();
 
       await db.runTransaction(async (tx) => {
-        const [userSnap, petSnap, providerSnap, serviceSnap, slotSnap] = await Promise.all([
-          tx.get(userRef),
-          tx.get(petRef),
-          tx.get(providerRef),
-          tx.get(serviceRef),
-          tx.get(slotRef),
-        ]);
+        const [configSnap, userSnap, petSnap, providerSnap, serviceSnap, slotSnap] =
+          await Promise.all([
+            tx.get(configRef),
+            tx.get(userRef),
+            tx.get(petRef),
+            tx.get(providerRef),
+            tx.get(serviceRef),
+            tx.get(slotRef),
+          ]);
+
+        if (configSnap.exists && configSnap.get("bookingEnabled") === false) {
+          throw new ApiError(
+            503,
+            "unavailable",
+            "New bookings are temporarily paused for maintenance. Please try again later.",
+          );
+        }
 
         if (!userSnap.exists) {
           throw new ApiError(
@@ -366,6 +406,24 @@ export function createApp(deps: AppDeps): Express {
 
         const serviceData = serviceSnap.data() as DocumentData;
         const durationMinutes = validateDurationMinutes(serviceData.durationMinutes);
+        if (
+          expectedPriceInr !== null &&
+          typeof serviceData.priceInr === "number" &&
+          Math.abs(serviceData.priceInr - expectedPriceInr) > 0.001
+        ) {
+          throw new ApiError(
+            409,
+            "failed-precondition",
+            "This service price changed. Please review the latest price before booking.",
+          );
+        }
+        if (expectedDurationMinutes !== null && durationMinutes !== expectedDurationMinutes) {
+          throw new ApiError(
+            409,
+            "failed-precondition",
+            "This service duration changed. Please review the updated duration before booking.",
+          );
+        }
         const reqEndMs = reqStartMs + durationMinutes * 60_000;
         const slotStartTs = Timestamp.fromMillis(reqStartMs);
         const slotEndTs = Timestamp.fromMillis(reqEndMs);
@@ -380,16 +438,22 @@ export function createApp(deps: AppDeps): Express {
           .collection("bookings")
           .where("providerUid", "==", providerUid)
           .where("status", "==", "confirmed");
+        const ownerConfirmedQuery = db
+          .collection("bookings")
+          .where("ownerUid", "==", ownerUid)
+          .where("status", "==", "confirmed");
         const overlappingSlotsQuery = providerRef
           .collection("openTimes")
           .where("startAt", ">=", slotStartTs)
           .where("startAt", "<", slotEndTs);
 
-        const [existingSnap, confirmedSnap, overlappingSlotsSnap] = await Promise.all([
-          tx.get(existingQuery),
-          tx.get(confirmedQuery),
-          tx.get(overlappingSlotsQuery),
-        ]);
+        const [existingSnap, confirmedSnap, ownerConfirmedSnap, overlappingSlotsSnap] =
+          await Promise.all([
+            tx.get(existingQuery),
+            tx.get(confirmedQuery),
+            tx.get(ownerConfirmedQuery),
+            tx.get(overlappingSlotsQuery),
+          ]);
 
         if (!existingSnap.empty) {
           throw new ApiError(
@@ -406,6 +470,18 @@ export function createApp(deps: AppDeps): Express {
               400,
               "failed-precondition",
               "This time overlaps an existing confirmed booking for the selected service duration.",
+            );
+          }
+        }
+
+        for (const ownerDoc of ownerConfirmedSnap.docs) {
+          if (ownerDoc.get("petSnapshot")?.petId !== petId) continue;
+          const interval = resolveBookingIntervalMs(ownerDoc.data(), DEFAULT_DURATION_MINUTES);
+          if (interval && intervalsOverlap(interval.startMs, interval.endMs, reqStartMs, reqEndMs)) {
+            throw new ApiError(
+              409,
+              "failed-precondition",
+              "This pet already has a confirmed booking that overlaps this time.",
             );
           }
         }
@@ -525,12 +601,23 @@ export function createApp(deps: AppDeps): Express {
           );
         }
         const { startMs: reqStartMs, endMs: reqEndMs } = reqInterval;
+        if (reqStartMs <= nowMs()) {
+          throw new ApiError(
+            400,
+            "failed-precondition",
+            "This booking request has already expired and cannot be confirmed.",
+          );
+        }
         const startTs = Timestamp.fromMillis(reqStartMs);
         const endTs = Timestamp.fromMillis(reqEndMs);
 
         const confirmedBookingsQuery = db
           .collection("bookings")
           .where("providerUid", "==", providerUid)
+          .where("status", "==", "confirmed");
+        const ownerConfirmedQuery = db
+          .collection("bookings")
+          .where("ownerUid", "==", booking.ownerUid)
           .where("status", "==", "confirmed");
         const waitingBookingsQuery = db
           .collection("bookings")
@@ -546,6 +633,7 @@ export function createApp(deps: AppDeps): Express {
           providerSnap,
           ownerSnap,
           confirmedSnap,
+          ownerConfirmedSnap,
           waitingSnap,
           overlappingSlotsSnap,
         ] = await Promise.all([
@@ -553,6 +641,7 @@ export function createApp(deps: AppDeps): Express {
           tx.get(providerRef),
           tx.get(ownerRef),
           tx.get(confirmedBookingsQuery),
+          tx.get(ownerConfirmedQuery),
           tx.get(waitingBookingsQuery),
           tx.get(overlappingSlotsQuery),
         ]);
@@ -583,6 +672,23 @@ export function createApp(deps: AppDeps): Express {
               "failed-precondition",
               "This booking overlaps an existing confirmed booking.",
             );
+          }
+        }
+
+        const requestedPetId =
+          typeof booking.petSnapshot?.petId === "string" ? booking.petSnapshot.petId : "";
+        if (requestedPetId.length > 0) {
+          for (const ownerDoc of ownerConfirmedSnap.docs) {
+            if (ownerDoc.id === bookingId) continue;
+            if (ownerDoc.get("petSnapshot")?.petId !== requestedPetId) continue;
+            const interval = resolveBookingIntervalMs(ownerDoc.data(), DEFAULT_DURATION_MINUTES);
+            if (interval && intervalsOverlap(interval.startMs, interval.endMs, reqStartMs, reqEndMs)) {
+              throw new ApiError(
+                409,
+                "failed-precondition",
+                "This pet already has another confirmed booking at an overlapping time.",
+              );
+            }
           }
         }
 
@@ -729,6 +835,8 @@ export function createApp(deps: AppDeps): Express {
     wrap(async ({ uid }, data) => {
       const bookingId = requireNonEmptyString(data.bookingId, "bookingId");
       const rawReason = typeof data.reason === "string" ? data.reason.trim().slice(0, 240) : "";
+      const expectedStatus =
+        typeof data.expectedStatus === "string" ? data.expectedStatus.trim() : "";
       const bookingRef = db.collection("bookings").doc(bookingId);
       let counterpartyUid = "";
       let cancelledBy: "owner" | "provider" = "owner";
@@ -747,6 +855,14 @@ export function createApp(deps: AppDeps): Express {
             403,
             "permission-denied",
             "Only the booking owner or provider can cancel this booking.",
+          );
+        }
+
+        if (expectedStatus.length > 0 && booking.status !== expectedStatus) {
+          throw new ApiError(
+            409,
+            "failed-precondition",
+            "This booking status changed. Please refresh and try again.",
           );
         }
 
@@ -809,9 +925,11 @@ export function createApp(deps: AppDeps): Express {
         }
 
         const now = FieldValue.serverTimestamp();
+        const currentMs = nowMs();
         for (const slotSnap of slotSnaps) {
           if (!slotSnap.exists || slotSnap.get("status") !== "booked") continue;
           const slotStartMs = toMillis(slotSnap.get("startAt"));
+          if (slotStartMs === null || slotStartMs <= currentMs) continue;
           if (
             !isSlotCoveredByOtherConfirmedBooking(
               slotSnap.id,
@@ -971,6 +1089,13 @@ export function createApp(deps: AppDeps): Express {
       const food = typeof data.food === "string" ? data.food.trim().slice(0, 120) : "";
       const medicine = typeof data.medicine === "string" ? data.medicine.trim().slice(0, 120) : "";
       const notes = typeof data.notes === "string" ? data.notes.trim().slice(0, 400) : "";
+      if (!mood && !food && !medicine && !notes) {
+        throw new ApiError(
+          400,
+          "invalid-argument",
+          "Please fill in at least one field before saving the visit report.",
+        );
+      }
 
       const bookingRef = db.collection("bookings").doc(bookingId);
       await db.runTransaction(async (tx) => {
@@ -1024,9 +1149,11 @@ export function createApp(deps: AppDeps): Express {
         .collection("openTimes")
         .doc(slotId);
       let declinedCount = 0;
+      const declinedNotifications: Array<{ uid: string; bookingId: string }> = [];
 
       await db.runTransaction(async (tx) => {
         declinedCount = 0;
+        declinedNotifications.length = 0;
         const slotSnap = await tx.get(slotRef);
         if (!slotSnap.exists) throw new ApiError(404, "not-found", "Time slot not found.");
         if (slotSnap.get("status") === "booked") {
@@ -1053,10 +1180,24 @@ export function createApp(deps: AppDeps): Express {
             updatedAt: now,
           });
           declinedCount += 1;
+          const ownerUid = doc.get("ownerUid");
+          if (typeof ownerUid === "string" && ownerUid.length > 0) {
+            declinedNotifications.push({ uid: ownerUid, bookingId: doc.id });
+          }
         }
 
         tx.delete(slotRef);
       });
+
+      for (const item of declinedNotifications) {
+        void sendPushToUser(
+          item.uid,
+          "Time slot removed",
+          "The provider removed this time slot. Tap to pick another available time.",
+          item.bookingId,
+          CHANNEL_BOOKINGS,
+        );
+      }
 
       return { removed: true, declinedCount };
     }),
@@ -1107,6 +1248,9 @@ export function createApp(deps: AppDeps): Express {
           tx.get(providerRef),
           tx.get(reviewRef),
         ]);
+        if (!providerSnap.exists) {
+          throw new ApiError(404, "not-found", "This provider is no longer available.");
+        }
         if (existingReviewSnap.exists) {
           throw new ApiError(409, "already-exists", "You have already reviewed this booking.");
         }
@@ -1176,71 +1320,103 @@ export function createApp(deps: AppDeps): Express {
         throw new ApiError(400, "invalid-argument", "Message must be 1–500 characters.");
       }
 
+      const rawClientMsgId =
+        typeof data.clientMessageId === "string" ? data.clientMessageId.trim() : "";
+      const clientMessageId = /^[A-Za-z0-9_-]{8,64}$/.test(rawClientMsgId)
+        ? rawClientMsgId
+        : "";
+
       const bookingRef = db.collection("bookings").doc(bookingId);
-      const [bookingSnap, userSnap] = await Promise.all([
-        bookingRef.get(),
-        db.collection("users").doc(uid).get(),
-      ]);
+      const userRef = db.collection("users").doc(uid);
+      const msgRef = clientMessageId
+        ? bookingRef.collection("messages").doc(clientMessageId)
+        : bookingRef.collection("messages").doc();
 
-      if (!bookingSnap.exists) {
-        throw new ApiError(404, "not-found", "Booking not found.");
-      }
-      const booking = bookingSnap.data() as DocumentData;
-      const isOwner = booking.ownerUid === uid;
-      const isProvider = booking.providerUid === uid;
-      if (!isOwner && !isProvider) {
-        throw new ApiError(
-          403,
-          "permission-denied",
-          "Only booking participants can send messages.",
-        );
-      }
-      if (!CHAT_ALLOWED_BOOKING_STATUSES.has(booking.status)) {
-        throw new ApiError(
-          400,
-          "failed-precondition",
-          "Chat is closed for declined or cancelled bookings.",
-        );
-      }
+      let senderName = "forpet User";
+      let recipientUid = "";
+      let duplicate = false;
 
-      const userDocName =
-        userSnap.exists && typeof userSnap.get("name") === "string"
-          ? userSnap.get("name").trim()
-          : "";
-      const fallbackName = isOwner
-        ? typeof booking.ownerName === "string"
-          ? booking.ownerName.trim()
-          : ""
-        : typeof booking.providerSnapshot?.businessName === "string"
-          ? booking.providerSnapshot.businessName.trim()
-          : "";
-      const senderName = (userDocName || fallbackName || "forpet User").slice(0, 80);
+      await db.runTransaction(async (tx) => {
+        const [bookingSnap, userSnap, existingMsgSnap] = await Promise.all([
+          tx.get(bookingRef),
+          tx.get(userRef),
+          clientMessageId ? tx.get(msgRef) : Promise.resolve(null),
+        ]);
 
-      const msgRef = bookingRef.collection("messages").doc();
-      await msgRef.set({
-        senderUid: uid,
-        senderName,
-        text,
-        createdAt: FieldValue.serverTimestamp(),
+        if (!bookingSnap.exists) {
+          throw new ApiError(404, "not-found", "Booking not found.");
+        }
+        const booking = bookingSnap.data() as DocumentData;
+        const isOwner = booking.ownerUid === uid;
+        const isProvider = booking.providerUid === uid;
+        if (!isOwner && !isProvider) {
+          throw new ApiError(
+            403,
+            "permission-denied",
+            "Only booking participants can send messages.",
+          );
+        }
+        if (booking.ownerDeleted === true || booking.providerDeleted === true) {
+          throw new ApiError(
+            400,
+            "failed-precondition",
+            "Chat is closed because a participant deleted their account.",
+          );
+        }
+        if (!CHAT_ALLOWED_BOOKING_STATUSES.has(booking.status)) {
+          throw new ApiError(
+            400,
+            "failed-precondition",
+            "Chat is closed for declined or cancelled bookings.",
+          );
+        }
+
+        if (existingMsgSnap && existingMsgSnap.exists) {
+          duplicate = true;
+          return;
+        }
+
+        const userDocName =
+          userSnap.exists && typeof userSnap.get("name") === "string"
+            ? userSnap.get("name").trim()
+            : "";
+        const fallbackName = isOwner
+          ? typeof booking.ownerName === "string"
+            ? booking.ownerName.trim()
+            : ""
+          : typeof booking.providerSnapshot?.businessName === "string"
+            ? booking.providerSnapshot.businessName.trim()
+            : "";
+        senderName = (userDocName || fallbackName || "forpet User").slice(0, 80);
+
+        tx.set(msgRef, {
+          senderUid: uid,
+          senderName,
+          text,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+
+        recipientUid = isOwner
+          ? typeof booking.providerUid === "string"
+            ? booking.providerUid
+            : ""
+          : typeof booking.ownerUid === "string"
+            ? booking.ownerUid
+            : "";
       });
 
-      const recipientUid = isOwner
-        ? typeof booking.providerUid === "string"
-          ? booking.providerUid
-          : ""
-        : typeof booking.ownerUid === "string"
-          ? booking.ownerUid
-          : "";
-      void sendPushToUser(
-        recipientUid,
-        senderName,
-        text.slice(0, 140),
-        bookingId,
-        CHANNEL_CHAT,
-        { type: "chat" },
-      );
+      if (!duplicate) {
+        void sendPushToUser(
+          recipientUid,
+          senderName,
+          text.slice(0, 140),
+          bookingId,
+          CHANNEL_CHAT,
+          { type: "chat" },
+        );
+      }
 
-      return { messageId: msgRef.id, sent: true };
+      return { messageId: msgRef.id, sent: true, duplicate };
     }),
   );
 
@@ -1271,11 +1447,18 @@ export function createApp(deps: AppDeps): Express {
 
       const providerRef = db.collection("providers").doc(providerUid);
       const verificationRef = providerRef.collection("private").doc("verification");
+      const declinedWaitingNotifications: Array<{ uid: string; bookingId: string }> = [];
 
       await db.runTransaction(async (tx) => {
-        const [providerSnap, verificationSnap] = await Promise.all([
+        declinedWaitingNotifications.length = 0;
+        const waitingQuery = db
+          .collection("bookings")
+          .where("providerUid", "==", providerUid)
+          .where("status", "==", "waiting");
+        const [providerSnap, verificationSnap, waitingSnap] = await Promise.all([
           tx.get(providerRef),
           tx.get(verificationRef),
+          decision === "rejected" ? tx.get(waitingQuery) : Promise.resolve(null),
         ]);
         if (!providerSnap.exists) {
           throw new ApiError(404, "not-found", "Provider listing not found.");
@@ -1303,6 +1486,20 @@ export function createApp(deps: AppDeps): Express {
             reviewedAt: now,
           });
         }
+        if (waitingSnap && !waitingSnap.empty) {
+          for (const wDoc of waitingSnap.docs) {
+            tx.update(wDoc.ref, {
+              status: "declined",
+              declineReason: "This provider listing is no longer approved for bookings.",
+              respondedAt: now,
+              updatedAt: now,
+            });
+            const ownerUid = wDoc.get("ownerUid");
+            if (typeof ownerUid === "string" && ownerUid.length > 0) {
+              declinedWaitingNotifications.push({ uid: ownerUid, bookingId: wDoc.id });
+            }
+          }
+        }
       });
 
       void sendPushToUser(
@@ -1313,7 +1510,17 @@ export function createApp(deps: AppDeps): Express {
           : rejectionReason,
         undefined,
         CHANNEL_BOOKINGS,
+        { type: "provider_review" },
       );
+      for (const item of declinedWaitingNotifications) {
+        void sendPushToUser(
+          item.uid,
+          "Booking request declined",
+          "This provider listing is no longer approved for bookings.",
+          item.bookingId,
+          CHANNEL_BOOKINGS,
+        );
+      }
 
       return { providerUid, approvalStatus: decision };
     }),
@@ -1331,18 +1538,74 @@ export function createApp(deps: AppDeps): Express {
         .get();
       if (!ownerBookingsSnap.empty) {
         const ops: Array<(batch: WriteBatch) => void> = [];
+        const currentMs = nowMs();
         for (const doc of ownerBookingsSnap.docs) {
           const status = doc.get("status");
+          const slotStartMs = toMillis(doc.get("providerSnapshot")?.slotStartAt);
           const updates: Record<string, unknown> = {
             ownerName: "Deleted user",
+            ownerNote: "",
             ownerPhone: FieldValue.delete(),
             ownerPhoneExpiresAt: FieldValue.delete(),
             ownerDeleted: true,
+            petSnapshot: {
+              name: "Pet",
+              notes: "",
+              allergies: "",
+            },
             updatedAt: FieldValue.serverTimestamp(),
           };
           if (status === "waiting") {
             updates.status = "cancelled";
             updates.cancelledAt = FieldValue.serverTimestamp();
+            updates.cancelReason = "The pet owner account was deleted.";
+          } else if (status === "confirmed") {
+            const isFutureOrUnknown = slotStartMs === null || slotStartMs > currentMs;
+            if (isFutureOrUnknown || doc.get("providerDeleted") === true) {
+              updates.status = "cancelled";
+              updates.cancelledAt = FieldValue.serverTimestamp();
+              updates.cancelReason =
+                doc.get("providerDeleted") === true
+                  ? "Both accounts were deleted."
+                  : "The pet owner account was deleted.";
+              // Release future booked slots belonging to the provider
+              const providerId = doc.get("providerUid");
+              if (
+                isFutureOrUnknown &&
+                typeof providerId === "string" &&
+                providerId.length > 0 &&
+                doc.get("providerDeleted") !== true
+              ) {
+                const blockedIds: string[] = Array.isArray(doc.get("blockedSlotIds"))
+                  ? doc.get("blockedSlotIds")
+                  : typeof doc.get("slotId") === "string"
+                    ? [doc.get("slotId")]
+                    : [];
+                for (const sId of blockedIds) {
+                  if (typeof sId === "string" && sId.length > 0) {
+                    const sRef = db
+                      .collection("providers")
+                      .doc(providerId)
+                      .collection("openTimes")
+                      .doc(sId);
+                    const sSnap = await sRef.get();
+                    const sStartMs = toMillis(sSnap.get("startAt"));
+                    if (
+                      sSnap.exists &&
+                      sSnap.get("status") === "booked" &&
+                      (sStartMs === null || sStartMs > currentMs)
+                    ) {
+                      ops.push((batch) =>
+                        batch.update(sRef, {
+                          status: "open",
+                          updatedAt: FieldValue.serverTimestamp(),
+                        }),
+                      );
+                    }
+                  }
+                }
+              }
+            }
           }
           ops.push((batch) => batch.set(doc.ref, updates, { merge: true }));
           ops.push((batch) => batch.delete(doc.ref.collection("private").doc("contact")));
@@ -1369,12 +1632,14 @@ export function createApp(deps: AppDeps): Express {
         .where("providerUid", "==", uid)
         .get();
       if (!providerBookingsSnap.empty) {
+        const currentMs = nowMs();
         for (const doc of providerBookingsSnap.docs) {
           await deleteCollectionDocs(doc.ref.collection("messages"));
         }
         const ops: Array<(batch: WriteBatch) => void> = [];
         for (const doc of providerBookingsSnap.docs) {
           const status = doc.get("status");
+          const slotStartMs = toMillis(doc.get("providerSnapshot")?.slotStartAt);
           const updates: Record<string, unknown> = {
             providerSnapshot: { businessName: "Deleted provider" },
             ownerPhone: FieldValue.delete(),
@@ -1386,6 +1651,16 @@ export function createApp(deps: AppDeps): Express {
             updates.status = "declined";
             updates.declineReason = "This provider account was deleted.";
             updates.respondedAt = FieldValue.serverTimestamp();
+          } else if (status === "confirmed") {
+            const isFutureOrUnknown = slotStartMs === null || slotStartMs > currentMs;
+            if (isFutureOrUnknown || doc.get("ownerDeleted") === true) {
+              updates.status = "cancelled";
+              updates.cancelledAt = FieldValue.serverTimestamp();
+              updates.cancelReason =
+                doc.get("ownerDeleted") === true
+                  ? "Both accounts were deleted."
+                  : "This provider account was deleted.";
+            }
           }
           ops.push((batch) => batch.set(doc.ref, updates, { merge: true }));
           ops.push((batch) => batch.delete(doc.ref.collection("private").doc("contact")));
@@ -1401,6 +1676,7 @@ export function createApp(deps: AppDeps): Express {
         deleteCollectionDocs(providerRef.collection("openTimes")),
         deleteCollectionDocs(providerRef.collection("reviews")),
         deleteCollectionDocs(providerRef.collection("customerNotes")),
+        deleteCollectionDocs(providerRef.collection("verificationProofs")),
       ]);
 
       const [lostPetsSnap, adoptionsSnap, supportTicketsSnap] = await Promise.all([

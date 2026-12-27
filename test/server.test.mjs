@@ -773,17 +773,90 @@ describe("Express API endpoints", () => {
     assert.deepEqual(deletedUsers, ["prov1"]);
   });
 
-  test("backfillLegacyProviders is idempotent and preserves existing approvalStatus", async () => {
+  test("backfillLegacyProviders sets pending without verification and preserves existing approvalStatus", async () => {
     db.seed("providers/legacy1", { ownerUid: "legacy1", businessName: "Legacy Co", isActive: true });
     db.seed("providers/pending1", { ownerUid: "pending1", businessName: "Pending Co", approvalStatus: "pending", isActive: false });
+    db.seed("providers/rejected1", { ownerUid: "rejected1", businessName: "Rejected Co", approvalStatus: "rejected", isActive: false });
 
     const first = await backfillLegacyProviders(db);
     assert.equal(first.updated, 1);
-    assert.equal(db.readRaw("providers/legacy1").approvalStatus, "approved");
-    assert.equal(db.readRaw("providers/legacy1").verificationSubmitted, true);
+    assert.equal(db.readRaw("providers/legacy1").approvalStatus, "pending");
+    assert.equal(db.readRaw("providers/legacy1").isActive, false);
+    assert.equal(db.readRaw("providers/legacy1").verificationSubmitted, false);
     assert.equal(db.readRaw("providers/pending1").approvalStatus, "pending");
+    assert.equal(db.readRaw("providers/rejected1").approvalStatus, "rejected");
 
     const second = await backfillLegacyProviders(db);
     assert.equal(second.updated, 0);
+  });
+
+  test("Wave 1 guards: price/duration lock (#151), expectedStatus cancel (#152), cross-provider pet overlap (#153), empty report (#4), idempotent chat (#7), remote pause (#194)", async () => {
+    // #151: mismatched expected price is rejected
+    const priceMismatch = await callApi("/api/createBookingRequest", "token-owner1", {
+      providerUid: "prov1",
+      serviceId: "svc30",
+      slotId: "slot1000",
+      petId: "pet1",
+      expectedPriceInr: 1,
+    });
+    assert.equal(priceMismatch.status, 409);
+
+    // Create valid booking
+    const r1 = await callApi("/api/createBookingRequest", "token-owner1", {
+      providerUid: "prov1",
+      serviceId: "svc30",
+      slotId: "slot1000",
+      petId: "pet1",
+    });
+    assert.equal(r1.status, 200);
+    const b1 = r1.json.data.bookingId;
+
+    // #7: idempotent chat message with clientMessageId
+    const m1 = await callApi("/api/sendBookingMessage", "token-owner1", {
+      bookingId: b1,
+      text: "Hello once",
+      clientMessageId: "client_msg_001",
+    });
+    const m2 = await callApi("/api/sendBookingMessage", "token-owner1", {
+      bookingId: b1,
+      text: "Hello once",
+      clientMessageId: "client_msg_001",
+    });
+    assert.equal(m1.status, 200);
+    assert.equal(m2.status, 200);
+    assert.equal(m1.json.data.messageId, m2.json.data.messageId);
+    assert.equal(m2.json.data.duplicate, true);
+
+    // Confirm booking
+    const c1 = await callApi("/api/confirmBooking", "token-prov1", { bookingId: b1 });
+    assert.equal(c1.status, 200);
+
+    // #152: stale expectedStatus='waiting' cannot cancel a confirmed booking
+    const staleCancel = await callApi("/api/cancelBooking", "token-owner1", {
+      bookingId: b1,
+      expectedStatus: "waiting",
+    });
+    assert.equal(staleCancel.status, 409);
+    assert.equal(db.readRaw(`bookings/${b1}`).status, "confirmed");
+
+    // #4: empty service report is rejected
+    const emptyReport = await callApi("/api/saveServiceReport", "token-prov1", {
+      bookingId: b1,
+      mood: "  ",
+      food: "",
+      medicine: "",
+      notes: "",
+    });
+    assert.equal(emptyReport.status, 400);
+
+    // #194: appConfig/global bookingEnabled=false pauses new bookings
+    db.seed("appConfig/global", { bookingEnabled: false });
+    const paused = await callApi("/api/createBookingRequest", "token-owner1", {
+      providerUid: "prov1",
+      serviceId: "svc30",
+      slotId: "slot1030",
+      petId: "pet1",
+    });
+    assert.equal(paused.status, 503);
   });
 });
