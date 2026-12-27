@@ -12,8 +12,13 @@ import {
 function initAdmin() {
   const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
   if (rawJson) {
-    const parsed = JSON.parse(rawJson);
-    initializeApp({ credential: cert(parsed) });
+    try {
+      const parsed = JSON.parse(rawJson);
+      initializeApp({ credential: cert(parsed) });
+    } catch {
+      console.error("Invalid FIREBASE_SERVICE_ACCOUNT_JSON format; expected valid JSON.");
+      process.exit(1);
+    }
   } else {
     // Supports GOOGLE_APPLICATION_CREDENTIALS or local dev fallback.
     initializeApp();
@@ -24,8 +29,43 @@ initAdmin();
 const db = getFirestore();
 
 const app = express();
-app.use(cors());
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Allow native mobile / curl requests that do not send an Origin header.
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.includes(origin)) return callback(null, true);
+      return callback(null, false);
+    },
+  }),
+);
 app.use(express.json({ limit: "64kb" }));
+
+// Lightweight in-memory sliding-window rate limiter (per IP/UID, 60 req/min).
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 60;
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+function checkRateLimit(key: string) {
+  const now = Date.now();
+  const entry = rateBuckets.get(key);
+  if (!entry || now >= entry.resetAt) {
+    rateBuckets.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    if (rateBuckets.size > 5_000) {
+      for (const [k, v] of rateBuckets) {
+        if (now >= v.resetAt) rateBuckets.delete(k);
+      }
+    }
+    return;
+  }
+  entry.count += 1;
+  if (entry.count > RATE_LIMIT_MAX_REQUESTS) {
+    throw new ApiError(429, "resource-exhausted", "Too many requests. Please slow down and try again.");
+  }
+}
 
 const ALLOWED_SERVICE_TYPES = new Set([
   "grooming",
@@ -55,15 +95,17 @@ async function requireAuthUid(req: Request): Promise<string> {
   if (!idToken) {
     throw new ApiError(401, "unauthenticated", "Missing authentication token.");
   }
+  let decodedUid: string | undefined;
   try {
-    const decoded = await getAuth().verifyIdToken(idToken);
-    if (!decoded.uid) {
-      throw new ApiError(401, "unauthenticated", "Invalid authentication token.");
-    }
-    return decoded.uid;
+    const decoded = await getAuth().verifyIdToken(idToken, true);
+    decodedUid = decoded.uid;
   } catch {
     throw new ApiError(401, "unauthenticated", "Session expired. Please sign in again.");
   }
+  if (!decodedUid) {
+    throw new ApiError(401, "unauthenticated", "Invalid authentication token.");
+  }
+  return decodedUid;
 }
 
 function requireNonEmptyString(value: unknown, fieldName: string): string {
@@ -78,7 +120,10 @@ function wrap(
 ) {
   return async (req: Request, res: Response) => {
     try {
+      const ipKey = req.ip || "unknown";
+      checkRateLimit(`ip:${ipKey}`);
       const uid = await requireAuthUid(req);
+      checkRateLimit(`uid:${uid}`);
       const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<
         string,
         unknown
@@ -106,21 +151,24 @@ app.post(
   "/api/syncStartingPrice",
   wrap(async (providerUid) => {
     const providerRef = db.collection("providers").doc(providerUid);
-    const providerSnap = await providerRef.get();
-    if (!providerSnap.exists) return { startingPriceInr: null };
-
-    const servicesSnap = await providerRef.collection("services").get();
     let minPrice: number | null = null;
-    for (const doc of servicesSnap.docs) {
-      const price = doc.get("priceInr");
-      if (typeof price === "number" && price > 0) {
-        if (minPrice === null || price < minPrice) minPrice = price;
-      }
-    }
+    await db.runTransaction(async (tx) => {
+      const providerSnap = await tx.get(providerRef);
+      if (!providerSnap.exists) return;
 
-    await providerRef.update({
-      startingPriceInr: minPrice,
-      updatedAt: FieldValue.serverTimestamp(),
+      const servicesSnap = await tx.get(providerRef.collection("services"));
+      let computedMin: number | null = null;
+      for (const doc of servicesSnap.docs) {
+        const price = doc.get("priceInr");
+        if (typeof price === "number" && price > 0) {
+          if (computedMin === null || price < computedMin) computedMin = price;
+        }
+      }
+      minPrice = computedMin;
+      tx.update(providerRef, {
+        startingPriceInr: computedMin,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
     });
     return { startingPriceInr: minPrice };
   }),
@@ -191,6 +239,9 @@ app.post(
       const slotData = slotSnap.data() as DocumentData;
       if (slotData.status !== "open") {
         throw new ApiError(400, "failed-precondition", "This time slot has already been booked.");
+      }
+      if (slotData.startAt instanceof Timestamp && slotData.startAt.toMillis() <= Date.now()) {
+        throw new ApiError(400, "failed-precondition", "This time slot has already passed.");
       }
 
       const providerData = providerSnap.data() as DocumentData;
@@ -277,6 +328,7 @@ app.post(
     let autoDeclinedCount = 0;
 
     await db.runTransaction(async (tx) => {
+      autoDeclinedCount = 0;
       const bookingSnap = await tx.get(bookingRef);
       if (!bookingSnap.exists) throw new ApiError(404, "not-found", "Booking request not found.");
       const booking = bookingSnap.data() as DocumentData;
@@ -387,10 +439,25 @@ app.post(
       if (booking.ownerUid !== ownerUid) {
         throw new ApiError(403, "permission-denied", "Only the pet owner can cancel this booking request.");
       }
-      if (booking.status !== "waiting") {
-        throw new ApiError(400, "failed-precondition", "You can only cancel a booking while it is still waiting.");
+      if (booking.status !== "waiting" && booking.status !== "confirmed") {
+        throw new ApiError(
+          400,
+          "failed-precondition",
+          "Only waiting or confirmed bookings can be cancelled.",
+        );
       }
       const now = FieldValue.serverTimestamp();
+      if (booking.status === "confirmed" && typeof booking.providerUid === "string" && typeof booking.slotId === "string") {
+        const slotRef = db
+          .collection("providers")
+          .doc(booking.providerUid)
+          .collection("openTimes")
+          .doc(booking.slotId);
+        const slotSnap = await tx.get(slotRef);
+        if (slotSnap.exists && slotSnap.get("status") === "booked") {
+          tx.update(slotRef, { status: "open", updatedAt: now });
+        }
+      }
       tx.update(bookingRef, { status: "cancelled", cancelledAt: now, updatedAt: now });
     });
 
@@ -413,6 +480,14 @@ app.post(
       }
       if (booking.status !== "confirmed") {
         throw new ApiError(400, "failed-precondition", "Only confirmed bookings can be marked as completed.");
+      }
+      const slotStartAt = booking.providerSnapshot?.slotStartAt;
+      if (slotStartAt instanceof Timestamp && slotStartAt.toMillis() > Date.now()) {
+        throw new ApiError(
+          400,
+          "failed-precondition",
+          "You cannot mark a booking completed before its scheduled visit time.",
+        );
       }
 
       const ownerRef = db.collection("users").doc(booking.ownerUid);
@@ -451,6 +526,18 @@ app.post(
           400,
           "failed-precondition",
           "Service reports can only be added to confirmed or completed bookings.",
+        );
+      }
+      const reportStartAt = booking.providerSnapshot?.slotStartAt;
+      if (
+        booking.status === "confirmed" &&
+        reportStartAt instanceof Timestamp &&
+        reportStartAt.toMillis() > Date.now()
+      ) {
+        throw new ApiError(
+          400,
+          "failed-precondition",
+          "Service reports can only be added once the visit has started.",
         );
       }
       const now = FieldValue.serverTimestamp();
@@ -581,10 +668,16 @@ app.post(
           typeof providerSnap.get("averageRating") === "number"
             ? providerSnap.get("averageRating")
             : 0;
+        const prevSum =
+          typeof providerSnap.get("ratingSum") === "number"
+            ? providerSnap.get("ratingSum")
+            : prevAvg * prevCount;
         updatedCount = prevCount + 1;
-        updatedAverage = Math.round(((prevAvg * prevCount + rating) / updatedCount) * 10) / 10;
+        const nextSum = prevSum + rating;
+        updatedAverage = Math.round((nextSum / updatedCount) * 10) / 10;
 
         tx.update(providerRef, {
+          ratingSum: nextSum,
           averageRating: updatedAverage,
           reviewCount: updatedCount,
           updatedAt: now,
@@ -636,7 +729,9 @@ app.post(
           updates.status = "cancelled";
           updates.cancelledAt = FieldValue.serverTimestamp();
         }
-        ops.push((batch) => batch.update(doc.ref, updates));
+        ops.push((batch) => batch.set(doc.ref, updates, { merge: true }));
+
+        await deleteCollectionDocs(doc.ref.collection("messages"));
 
         if (doc.get("reviewSubmitted") === true && typeof doc.get("providerUid") === "string") {
           const reviewRef = db
@@ -644,7 +739,10 @@ app.post(
             .doc(doc.get("providerUid"))
             .collection("reviews")
             .doc(doc.id);
-          ops.push((batch) => batch.update(reviewRef, { authorName: "Deleted user" }));
+          const reviewSnap = await reviewRef.get();
+          if (reviewSnap.exists) {
+            ops.push((batch) => batch.update(reviewRef, { authorName: "Deleted user" }));
+          }
         }
       }
       await commitInChunks(ops);
@@ -655,6 +753,9 @@ app.post(
       .where("providerUid", "==", uid)
       .get();
     if (!providerBookingsSnap.empty) {
+      for (const doc of providerBookingsSnap.docs) {
+        await deleteCollectionDocs(doc.ref.collection("messages"));
+      }
       await commitInChunks(
         providerBookingsSnap.docs.map((doc) => (batch) => {
           const status = doc.get("status");
@@ -668,7 +769,7 @@ app.post(
             updates.declineReason = "This provider account was deleted.";
             updates.respondedAt = FieldValue.serverTimestamp();
           }
-          batch.update(doc.ref, updates);
+          batch.set(doc.ref, updates, { merge: true });
         }),
       );
     }
@@ -692,7 +793,19 @@ app.post(
   }),
 );
 
-const port = Number(process.env.PORT || 8080);
-app.listen(port, () => {
+app.use("/api", (_req, res) => {
+  res.status(404).json({ error: { code: "not-found", message: "Endpoint not found." } });
+});
+
+const rawPort = Number(process.env.PORT);
+const port = Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 8080;
+const httpServer = app.listen(port, () => {
   console.log(`forpet-api listening on :${port}`);
+});
+
+process.on("SIGTERM", () => {
+  console.log("SIGTERM received, closing HTTP server gracefully...");
+  httpServer.close(() => {
+    process.exit(0);
+  });
 });
