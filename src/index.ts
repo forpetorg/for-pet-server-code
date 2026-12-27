@@ -29,6 +29,8 @@ initAdmin();
 const db = getFirestore();
 
 const app = express();
+// Trust Render's reverse proxy so req.ip reflects the real client IP for rate limiting.
+app.set("trust proxy", 1);
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || "")
   .split(",")
   .map((o) => o.trim())
@@ -147,6 +149,16 @@ app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "forpet-api" });
 });
 
+app.get("/health/ready", async (_req, res) => {
+  try {
+    await db.collection("providers").limit(1).get();
+    res.json({ ok: true, service: "forpet-api", firestore: "ready" });
+  } catch (err) {
+    console.error("Readiness check failed:", err);
+    res.status(503).json({ ok: false, service: "forpet-api", firestore: "unavailable" });
+  }
+});
+
 app.post(
   "/api/syncStartingPrice",
   wrap(async (providerUid) => {
@@ -240,7 +252,10 @@ app.post(
       if (slotData.status !== "open") {
         throw new ApiError(400, "failed-precondition", "This time slot has already been booked.");
       }
-      if (slotData.startAt instanceof Timestamp && slotData.startAt.toMillis() <= Date.now()) {
+      if (!(slotData.startAt instanceof Timestamp)) {
+        throw new ApiError(400, "failed-precondition", "This time slot is missing a valid start time.");
+      }
+      if (slotData.startAt.toMillis() <= Date.now()) {
         throw new ApiError(400, "failed-precondition", "This time slot has already passed.");
       }
 
@@ -308,8 +323,7 @@ app.post(
               : "",
           slotDateKey: slotData.dateKey,
           slotTimeLabel: slotData.timeLabel,
-          slotStartAt:
-            slotData.startAt instanceof Timestamp ? slotData.startAt : Timestamp.now(),
+          slotStartAt: slotData.startAt,
         },
         createdAt: now,
         updatedAt: now,
@@ -760,7 +774,7 @@ app.post(
         providerBookingsSnap.docs.map((doc) => (batch) => {
           const status = doc.get("status");
           const updates: Record<string, unknown> = {
-            "providerSnapshot.businessName": "Deleted provider",
+            providerSnapshot: { businessName: "Deleted provider" },
             providerDeleted: true,
             updatedAt: FieldValue.serverTimestamp(),
           };
@@ -783,12 +797,30 @@ app.post(
       deleteCollectionDocs(providerRef.collection("customerNotes")),
     ]);
 
+    const [lostPetsSnap, adoptionsSnap, supportTicketsSnap] = await Promise.all([
+      db.collection("lostPets").where("reporterUid", "==", uid).get(),
+      db.collection("adoptions").where("posterUid", "==", uid).get(),
+      db.collection("supportTickets").where("reporterUid", "==", uid).get(),
+    ]);
+    await commitInChunks([
+      ...lostPetsSnap.docs.map((doc) => (batch: FirebaseFirestore.WriteBatch) => batch.delete(doc.ref)),
+      ...adoptionsSnap.docs.map((doc) => (batch: FirebaseFirestore.WriteBatch) => batch.delete(doc.ref)),
+      ...supportTicketsSnap.docs.map((doc) => (batch: FirebaseFirestore.WriteBatch) => batch.delete(doc.ref)),
+    ]);
+
     const rootBatch = db.batch();
     rootBatch.delete(providerRef);
     rootBatch.delete(userRef);
     await rootBatch.commit();
 
-    await getAuth().deleteUser(uid);
+    try {
+      await getAuth().deleteUser(uid);
+    } catch (err: unknown) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code !== "auth/user-not-found") {
+        throw err;
+      }
+    }
     return { deleted: true };
   }),
 );
@@ -805,7 +837,13 @@ const httpServer = app.listen(port, () => {
 
 process.on("SIGTERM", () => {
   console.log("SIGTERM received, closing HTTP server gracefully...");
+  const forceExitTimer = setTimeout(() => {
+    console.error("Graceful shutdown timed out; forcing exit.");
+    process.exit(1);
+  }, 10_000);
+  forceExitTimer.unref();
   httpServer.close(() => {
+    clearTimeout(forceExitTimer);
     process.exit(0);
   });
 });
