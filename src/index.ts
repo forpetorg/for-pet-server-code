@@ -2,6 +2,7 @@ import cors from "cors";
 import express, { type Request, type Response } from "express";
 import { cert, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
+import { getMessaging } from "firebase-admin/messaging";
 import {
   FieldValue,
   Timestamp,
@@ -27,6 +28,59 @@ function initAdmin() {
 
 initAdmin();
 const db = getFirestore();
+const messaging = getMessaging();
+
+async function sendPushToUser(
+  targetUid: string,
+  title: string,
+  body: string,
+  bookingId?: string,
+  channelId = "forpet_bookings",
+): Promise<void> {
+  if (!targetUid) return;
+  try {
+    const snap = await db.collection("users").doc(targetUid).collection("fcmTokens").get();
+    if (snap.empty) return;
+    const docs = snap.docs
+      .map((d) => ({ ref: d.ref, token: d.get("token") }))
+      .filter((x): x is { ref: FirebaseFirestore.DocumentReference; token: string } => typeof x.token === "string" && x.token.length >= 20);
+    if (docs.length === 0) return;
+
+    const response = await messaging.sendEachForMulticast({
+      tokens: docs.map((d) => d.token),
+      notification: { title, body },
+      data: {
+        title,
+        body,
+        channelId,
+        ...(bookingId ? { bookingId } : {}),
+      },
+      android: {
+        priority: "high",
+        notification: {
+          channelId,
+          icon: "ic_stat_forpet",
+        },
+      },
+    });
+
+    const staleRefs: FirebaseFirestore.DocumentReference[] = [];
+    response.responses.forEach((res, idx) => {
+      const code = res.error?.code;
+      if (
+        code === "messaging/registration-token-not-registered" ||
+        code === "messaging/invalid-registration-token"
+      ) {
+        staleRefs.push(docs[idx].ref);
+      }
+    });
+    if (staleRefs.length > 0) {
+      await commitInChunks(staleRefs.map((ref) => (batch) => batch.delete(ref)));
+    }
+  } catch (err) {
+    console.warn("FCM push skipped:", err);
+  }
+}
 
 const app = express();
 // Trust Render's reverse proxy so req.ip reflects the real client IP for rate limiting.
@@ -330,6 +384,12 @@ app.post(
       });
     });
 
+    void sendPushToUser(
+      providerUid,
+      "New booking request",
+      "A pet owner requested one of your open slots. Tap to review.",
+      bookingRef.id,
+    );
     return { bookingId: bookingRef.id };
   }),
 );
@@ -340,9 +400,12 @@ app.post(
     const bookingId = requireNonEmptyString(data.bookingId, "bookingId");
     const bookingRef = db.collection("bookings").doc(bookingId);
     let autoDeclinedCount = 0;
+    let confirmedOwnerUid = "";
+    const autoDeclinedOwners: string[] = [];
 
     await db.runTransaction(async (tx) => {
       autoDeclinedCount = 0;
+      autoDeclinedOwners.length = 0;
       const bookingSnap = await tx.get(bookingRef);
       if (!bookingSnap.exists) throw new ApiError(404, "not-found", "Booking request not found.");
       const booking = bookingSnap.data() as DocumentData;
@@ -388,6 +451,7 @@ app.post(
           : booking.ownerName ?? "Pet Owner";
 
       const now = FieldValue.serverTimestamp();
+      confirmedOwnerUid = typeof booking.ownerUid === "string" ? booking.ownerUid : "";
       tx.update(slotRef, { status: "booked", updatedAt: now });
       tx.update(bookingRef, {
         status: "confirmed",
@@ -406,10 +470,26 @@ app.post(
             updatedAt: now,
           });
           autoDeclinedCount += 1;
+          const competingOwner = doc.get("ownerUid");
+          if (typeof competingOwner === "string") autoDeclinedOwners.push(competingOwner);
         }
       }
     });
 
+    void sendPushToUser(
+      confirmedOwnerUid,
+      "Booking confirmed",
+      "Your pet care booking is confirmed. Tap to view details and contact info.",
+      bookingId,
+    );
+    for (const otherUid of autoDeclinedOwners) {
+      void sendPushToUser(
+        otherUid,
+        "Time slot taken",
+        "Another booking was confirmed for that time slot. Tap to pick another time.",
+        bookingId,
+      );
+    }
     return { status: "confirmed", autoDeclinedCount };
   }),
 );
@@ -421,6 +501,7 @@ app.post(
     const rawReason = typeof data.reason === "string" ? data.reason.trim() : "";
     const reason = rawReason.slice(0, 240) || "The provider declined this request.";
     const bookingRef = db.collection("bookings").doc(bookingId);
+    let declinedOwnerUid = "";
 
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(bookingRef);
@@ -432,10 +513,12 @@ app.post(
       if (booking.status !== "waiting") {
         throw new ApiError(400, "failed-precondition", "Only waiting requests can be declined.");
       }
+      declinedOwnerUid = typeof booking.ownerUid === "string" ? booking.ownerUid : "";
       const now = FieldValue.serverTimestamp();
       tx.update(bookingRef, { status: "declined", declineReason: reason, respondedAt: now, updatedAt: now });
     });
 
+    void sendPushToUser(declinedOwnerUid, "Booking declined", reason, bookingId);
     return { status: "declined" };
   }),
 );
@@ -445,6 +528,7 @@ app.post(
   wrap(async (ownerUid, data) => {
     const bookingId = requireNonEmptyString(data.bookingId, "bookingId");
     const bookingRef = db.collection("bookings").doc(bookingId);
+    let cancelledProviderUid = "";
 
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(bookingRef);
@@ -460,6 +544,7 @@ app.post(
           "Only waiting or confirmed bookings can be cancelled.",
         );
       }
+      cancelledProviderUid = typeof booking.providerUid === "string" ? booking.providerUid : "";
       const now = FieldValue.serverTimestamp();
       if (booking.status === "confirmed" && typeof booking.providerUid === "string" && typeof booking.slotId === "string") {
         const slotRef = db
@@ -475,6 +560,12 @@ app.post(
       tx.update(bookingRef, { status: "cancelled", cancelledAt: now, updatedAt: now });
     });
 
+    void sendPushToUser(
+      cancelledProviderUid,
+      "Booking cancelled",
+      "A pet owner cancelled their booking.",
+      bookingId,
+    );
     return { status: "cancelled" };
   }),
 );
@@ -484,6 +575,7 @@ app.post(
   wrap(async (providerUid, data) => {
     const bookingId = requireNonEmptyString(data.bookingId, "bookingId");
     const bookingRef = db.collection("bookings").doc(bookingId);
+    let completedOwnerUid = "";
 
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(bookingRef);
@@ -504,6 +596,7 @@ app.post(
         );
       }
 
+      completedOwnerUid = typeof booking.ownerUid === "string" ? booking.ownerUid : "";
       const ownerRef = db.collection("users").doc(booking.ownerUid);
       const ownerSnap = await tx.get(ownerRef);
       const now = FieldValue.serverTimestamp();
@@ -514,6 +607,12 @@ app.post(
       }
     });
 
+    void sendPushToUser(
+      completedOwnerUid,
+      "Booking completed",
+      "Your booking is marked complete (+10 loyalty points). Tap to leave a review!",
+      bookingId,
+    );
     return { status: "completed" };
   }),
 );
@@ -791,6 +890,7 @@ app.post(
     await Promise.all([
       deleteCollectionDocs(userRef.collection("pets")),
       deleteCollectionDocs(userRef.collection("savedProviders")),
+      deleteCollectionDocs(userRef.collection("fcmTokens")),
       deleteCollectionDocs(providerRef.collection("services")),
       deleteCollectionDocs(providerRef.collection("openTimes")),
       deleteCollectionDocs(providerRef.collection("reviews")),
