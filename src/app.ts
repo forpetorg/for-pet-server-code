@@ -1900,6 +1900,7 @@ export function createApp(deps: AppDeps): Express {
 
         const providerRef = db.collection("providers").doc(booking.providerUid);
         const newSlotRef = providerRef.collection("openTimes").doc(newSlotId);
+        const contactRef = bookingRef.collection("private").doc("contact");
         const oldSlotIds: string[] = Array.isArray(booking.blockedSlotIds)
           ? booking.blockedSlotIds
           : typeof booking.slotId === "string" && booking.slotId.length > 0
@@ -1910,18 +1911,39 @@ export function createApp(deps: AppDeps): Express {
           .collection("bookings")
           .where("providerUid", "==", booking.providerUid)
           .where("status", "==", "confirmed");
+        const allOpenTimesQuery = providerRef.collection("openTimes");
 
-        const [newSlotSnap, confirmedSnap, ...oldSlotSnaps] = await Promise.all([
-          tx.get(newSlotRef),
-          tx.get(confirmedQuery),
-          ...oldSlotRefs.map((r) => tx.get(r)),
-        ]);
+        const [providerSnap, newSlotSnap, confirmedSnap, allOpenTimesSnap, contactSnap, ...oldSlotSnaps] =
+          await Promise.all([
+            tx.get(providerRef),
+            tx.get(newSlotRef),
+            tx.get(confirmedQuery),
+            booking.status === "confirmed" ? tx.get(allOpenTimesQuery) : Promise.resolve(null),
+            booking.status === "confirmed" ? tx.get(contactRef) : Promise.resolve(null),
+            ...oldSlotRefs.map((r) => tx.get(r)),
+          ]);
 
+        if (!providerSnap.exists || !isProviderApprovedAndActive(providerSnap.data())) {
+          throw new ApiError(
+            400,
+            "failed-precondition",
+            "This provider is currently unavailable for rescheduling.",
+          );
+        }
         if (!newSlotSnap.exists || newSlotSnap.get("status") !== "open") {
           throw new ApiError(400, "failed-precondition", "The selected new slot is not available.");
         }
+        const currentNowMs = nowMs();
+        const currentStartMs = toMillis(booking.providerSnapshot?.slotStartAt);
+        if (booking.status === "confirmed" && currentStartMs !== null && currentStartMs <= currentNowMs) {
+          throw new ApiError(
+            400,
+            "failed-precondition",
+            "An already-started confirmed booking cannot be rescheduled.",
+          );
+        }
         const newStartMs = toMillis(newSlotSnap.get("startAt"));
-        if (newStartMs === null || newStartMs <= nowMs()) {
+        if (newStartMs === null || newStartMs <= currentNowMs) {
           throw new ApiError(400, "failed-precondition", "The new slot must be in the future.");
         }
 
@@ -1934,17 +1956,56 @@ export function createApp(deps: AppDeps): Express {
         const otherConfirmed = confirmedSnap.docs.map((d) => ({ id: d.id, data: d.data() }));
 
         if (booking.status === "confirmed") {
+          for (const other of otherConfirmed) {
+            if (other.id === bookingId) continue;
+            const otherInterval = resolveBookingIntervalMs(other.data);
+            if (
+              otherInterval &&
+              intervalsOverlap(newStartMs, newEndMs, otherInterval.startMs, otherInterval.endMs)
+            ) {
+              throw new ApiError(
+                400,
+                "failed-precondition",
+                "This time overlaps another confirmed booking.",
+              );
+            }
+          }
+        }
+
+        const newBlockedSlotIds: string[] = [];
+        if (booking.status === "confirmed") {
+          const oldRefSet = new Set(oldSlotRefs.map((r) => r.id));
           for (const oldSnap of oldSlotSnaps) {
             if (!oldSnap.exists || oldSnap.get("status") !== "booked") continue;
             const oldStartMs = toMillis(oldSnap.get("startAt"));
             if (
               oldStartMs !== null &&
+              oldStartMs > currentNowMs &&
               !isSlotCoveredByOtherConfirmedBooking(oldSnap.id, oldStartMs, otherConfirmed, bookingId)
             ) {
               tx.update(oldSnap.ref, { status: "open", updatedAt: now });
             }
           }
+          newBlockedSlotIds.push(newSlotId);
           tx.update(newSlotRef, { status: "booked", updatedAt: now });
+          if (allOpenTimesSnap) {
+            for (const slotDoc of allOpenTimesSnap.docs) {
+              if (slotDoc.id === newSlotId) continue;
+              const sMs = toMillis(slotDoc.get("startAt"));
+              if (sMs === null || sMs < newStartMs || sMs >= newEndMs) continue;
+              const status = slotDoc.get("status");
+              if (status === "open" || oldRefSet.has(slotDoc.id)) {
+                tx.update(slotDoc.ref, { status: "booked", updatedAt: now });
+                newBlockedSlotIds.push(slotDoc.id);
+              }
+            }
+          }
+          if (contactSnap?.exists) {
+            tx.update(contactRef, {
+              expiresAt: Timestamp.fromMillis(newEndMs + PHONE_GRACE_MS),
+              updatedAt: now,
+            });
+          }
         }
 
         newDateKey = String(newSlotSnap.get("dateKey") ?? "");
@@ -1952,7 +2013,7 @@ export function createApp(deps: AppDeps): Express {
         const prevProviderSnap = (booking.providerSnapshot as Record<string, unknown> | undefined) ?? {};
         tx.update(bookingRef, {
           slotId: newSlotId,
-          blockedSlotIds: booking.status === "confirmed" ? [newSlotId] : [],
+          blockedSlotIds: newBlockedSlotIds,
           providerSnapshot: {
             ...prevProviderSnap,
             slotDateKey: newDateKey,
