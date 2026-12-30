@@ -154,22 +154,24 @@ class MockFirestore {
 
   collection(colPath) {
     const self = this;
-    const makeQuery = (filters = [], limitNum = null) => ({
+    const makeQuery = (filters = [], limitNum = null, orderSpec = null) => ({
       _colPath: colPath,
       _filters: filters,
       _limit: limitNum,
+      _orderSpec: orderSpec,
       doc: (id) => {
         const docId = id ?? `auto_${++self.autoCounter}`;
         return self._makeDocRef(`${colPath}/${docId}`);
       },
-      where: (field, op, value) => makeQuery([...filters, { field, op, value }], limitNum),
-      limit: (n) => makeQuery(filters, n),
-      get: async () => self._runQuery(self.docs, colPath, filters, limitNum),
+      where: (field, op, value) => makeQuery([...filters, { field, op, value }], limitNum, orderSpec),
+      orderBy: (field, direction = "asc") => makeQuery(filters, limitNum, { field, direction }),
+      limit: (n) => makeQuery(filters, n, orderSpec),
+      get: async () => self._runQuery(self.docs, colPath, filters, limitNum, orderSpec),
     });
     return makeQuery();
   }
 
-  _runQuery(store, colPath, filters, limitNum) {
+  _runQuery(store, colPath, filters, limitNum, orderSpec = null) {
     const prefix = `${colPath}/`;
     const matched = [];
     for (const [path, data] of store.entries()) {
@@ -199,6 +201,12 @@ class MockFirestore {
       if (ok) {
         matched.push(this._makeDocSnapshot(store, this._makeDocRef(path)));
       }
+    }
+    if (orderSpec) {
+      matched.sort((a, b) => {
+        const cmp = compareValues(a.get(orderSpec.field), b.get(orderSpec.field));
+        return orderSpec.direction === "desc" ? -cmp : cmp;
+      });
     }
     const docs = limitNum !== null ? matched.slice(0, limitNum) : matched;
     return { docs, empty: docs.length === 0, size: docs.length };
@@ -858,5 +866,112 @@ describe("Express API endpoints", () => {
       petId: "pet1",
     });
     assert.equal(paused.status, 503);
+  });
+
+  test("Phase 4: rescheduleBooking, redeemLoyaltyPoints, exportAccountData, admin/supportTickets, expireStaleRequests", async () => {
+    db.seed("users/owner1", {
+      name: "Alice",
+      phone: "+919000000001",
+      loyaltyPoints: 120,
+    });
+    db.seed("users/owner1/pets/pet1", {
+      name: "Bruno",
+      type: "Dog",
+      photoDataUrl: "data:image/jpeg;base64,AAAA",
+    });
+    db.seed("providers/prov1", {
+      ownerUid: "prov1",
+      businessName: "Deccan Paws",
+      area: "Madhapur",
+      serviceType: "grooming",
+      approvalStatus: "approved",
+      isActive: true,
+    });
+    db.seed("providers/prov1/openTimes/slotOld", {
+      dateKey: "2026-12-26",
+      timeLabel: "10:00 AM",
+      startAt: Timestamp.fromMillis(SLOT_1000),
+      status: "booked",
+    });
+    db.seed("providers/prov1/openTimes/slotNew", {
+      dateKey: "2026-12-26",
+      timeLabel: "11:00 AM",
+      startAt: Timestamp.fromMillis(SLOT_1100),
+      status: "open",
+    });
+    db.seed("bookings/bkResched", {
+      ownerUid: "owner1",
+      providerUid: "prov1",
+      slotId: "slotOld",
+      blockedSlotIds: ["slotOld"],
+      status: "confirmed",
+      serviceSnapshot: { name: "Bath", durationMinutes: 30, priceInr: 500 },
+      providerSnapshot: {
+        businessName: "Deccan Paws",
+        slotDateKey: "2026-12-26",
+        slotTimeLabel: "10:00 AM",
+        slotStartAt: Timestamp.fromMillis(SLOT_1000),
+      },
+    });
+    db.seed("bookings/bkStale", {
+      ownerUid: "owner1",
+      providerUid: "prov1",
+      slotId: "slotNew",
+      status: "waiting",
+      createdAt: Timestamp.fromMillis(BASE_NOW - 48 * 60 * 60_000),
+    });
+    db.seed("supportTickets/tk1", {
+      reporterUid: "owner1",
+      category: "bug",
+      subject: "Need help",
+      details: "Test ticket details",
+      status: "open",
+      createdAt: Timestamp.fromMillis(BASE_NOW - 1000),
+    });
+
+    // 1) Reschedule booking atomically reopens slotOld and books slotNew
+    const r = await callApi("/api/rescheduleBooking", "token-owner1", {
+      bookingId: "bkResched",
+      newSlotId: "slotNew",
+    });
+    assert.equal(r.status, 200);
+    assert.equal(db.readRaw("providers/prov1/openTimes/slotOld").status, "open");
+    assert.equal(db.readRaw("providers/prov1/openTimes/slotNew").status, "booked");
+    assert.equal(db.readRaw("bookings/bkResched").slotId, "slotNew");
+
+    // 2) Redeem loyalty points creates a voucher and deducts balance
+    const badRedeem = await callApi("/api/redeemLoyaltyPoints", "token-owner1", { points: 150 });
+    assert.equal(badRedeem.status, 400);
+    const okRedeem = await callApi("/api/redeemLoyaltyPoints", "token-owner1", { points: 100 });
+    assert.equal(okRedeem.status, 200);
+    assert.equal(okRedeem.json.data.remainingPoints, 20);
+    assert.equal(okRedeem.json.data.discountInr, 100);
+    assert.ok(String(okRedeem.json.data.code).startsWith("FP-"));
+
+    // 3) Data export omits inline base64 photo data
+    const exp = await callApi("/api/exportAccountData", "token-owner1", {});
+    assert.equal(exp.status, 200);
+    assert.equal(exp.json.data.pets.length, 1);
+    assert.equal(exp.json.data.pets[0].photoDataUrl, "[omitted-in-json-export]");
+
+    // 4) Staff ticket queue denies normal users and lets staff list/update
+    const denyTk = await callApi("/api/admin/supportTickets", "token-owner1", {});
+    assert.equal(denyTk.status, 403);
+    const listTk = await callApi("/api/admin/supportTickets", "token-staff", {});
+    assert.equal(listTk.status, 200);
+    assert.equal(listTk.json.data.tickets.length, 1);
+    const updTk = await callApi("/api/admin/supportTickets", "token-staff", {
+      ticketId: "tk1",
+      status: "resolved",
+      adminNote: "Handled",
+    });
+    assert.equal(updTk.status, 200);
+    assert.equal(db.readRaw("supportTickets/tk1").status, "resolved");
+
+    // 5) Staff expireStaleRequests expires waiting booking >24h old
+    const expStale = await callApi("/api/expireStaleRequests", "token-staff", { maxAgeHours: 24 });
+    assert.equal(expStale.status, 200);
+    assert.equal(expStale.json.data.expiredCount, 1);
+    assert.equal(db.readRaw("bookings/bkStale").status, "declined");
   });
 });
