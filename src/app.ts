@@ -2169,6 +2169,207 @@ export function createApp(deps: AppDeps): Express {
     }),
   );
 
+  // Phase 5 (Admin): Recent admin audit logs (staff/admin read-only).
+  app.post(
+    "/api/admin/auditLogs",
+    wrap(async ({ token }, data) => {
+      if (!isStaffToken(token)) {
+        throw new ApiError(403, "permission-denied", "Staff or admin privileges are required.");
+      }
+      const rawLimit = typeof data.limit === "number" ? Math.round(data.limit) : 50;
+      const maxRows = Math.max(1, Math.min(100, rawLimit));
+      const snap = await db
+        .collection("adminAuditLogs")
+        .orderBy("createdAt", "desc")
+        .limit(maxRows)
+        .get();
+      const logs = snap.docs.map((d) => ({
+        id: d.id,
+        action: String(d.get("action") ?? ""),
+        actorUid: String(d.get("actorUid") ?? ""),
+        providerUid: String(d.get("providerUid") ?? ""),
+        ticketId: String(d.get("ticketId") ?? ""),
+        decision: String(d.get("decision") ?? ""),
+        status: String(d.get("status") ?? ""),
+        reason: String(d.get("reason") ?? ""),
+        createdAtMs: toMillis(d.get("createdAt")) ?? 0,
+      }));
+      return { logs };
+    }),
+  );
+
+  // Phase 5 (Admin): Global app controls (read for staff, write strictly for admin === true).
+  app.post(
+    "/api/admin/appConfig",
+    wrap(async ({ uid, token }, data) => {
+      if (!isStaffToken(token)) {
+        throw new ApiError(403, "permission-denied", "Staff or admin privileges are required.");
+      }
+      const configRef = db.collection("appConfig").doc("global");
+      const mode = data.mode === "update" ? "update" : "get";
+      if (mode === "update") {
+        if (token.admin !== true) {
+          throw new ApiError(403, "permission-denied", "Only full admins can change global app controls.");
+        }
+        const updates: Record<string, unknown> = { updatedAt: FieldValue.serverTimestamp(), updatedByUid: uid };
+        if (typeof data.bookingEnabled === "boolean") updates.bookingEnabled = data.bookingEnabled;
+        if (typeof data.maintenanceMode === "boolean") updates.maintenanceMode = data.maintenanceMode;
+        if (typeof data.maintenanceMessage === "string") {
+          updates.maintenanceMessage = data.maintenanceMessage.trim().slice(0, 240);
+        }
+        if (typeof data.announcementText === "string") {
+          updates.announcementText = data.announcementText.trim().slice(0, 240);
+        }
+        if (typeof data.minVersionCode === "number" && Number.isFinite(data.minVersionCode)) {
+          updates.minVersionCode = Math.max(1, Math.round(data.minVersionCode));
+        }
+        await configRef.set(updates, { merge: true });
+        await db.collection("adminAuditLogs").doc().set({
+          action: "update_app_config",
+          actorUid: uid,
+          reason: `bookingEnabled=${updates.bookingEnabled ?? "unchanged"}, maintenanceMode=${updates.maintenanceMode ?? "unchanged"}`,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      }
+      const snap = await configRef.get();
+      return {
+        bookingEnabled: snap.exists ? snap.get("bookingEnabled") !== false : true,
+        maintenanceMode: snap.exists ? snap.get("maintenanceMode") === true : false,
+        maintenanceMessage: snap.exists ? String(snap.get("maintenanceMessage") ?? "") : "",
+        announcementText: snap.exists ? String(snap.get("announcementText") ?? "") : "",
+        minVersionCode:
+          snap.exists && typeof snap.get("minVersionCode") === "number"
+            ? snap.get("minVersionCode")
+            : 1,
+      };
+    }),
+  );
+
+  // Phase 5 (Admin): Community moderation queue for lostPets and adoptions.
+  app.post(
+    "/api/admin/communityModeration",
+    wrap(async ({ uid, token }, data) => {
+      if (!isStaffToken(token)) {
+        throw new ApiError(403, "permission-denied", "Staff or admin privileges are required.");
+      }
+      const action = typeof data.action === "string" ? data.action.trim() : "";
+      const collection = typeof data.collection === "string" ? data.collection.trim() : "";
+      const postId = typeof data.postId === "string" ? data.postId.trim() : "";
+
+      if (action && postId) {
+        if (collection !== "lostPets" && collection !== "adoptions") {
+          throw new ApiError(400, "invalid-argument", "Invalid collection.");
+        }
+        const ref = db.collection(collection).doc(postId);
+        const snap = await ref.get();
+        if (!snap.exists) {
+          throw new ApiError(404, "not-found", "Post not found.");
+        }
+        const now = FieldValue.serverTimestamp();
+        if (action === "delete") {
+          await ref.delete();
+        } else if (action === "resolve") {
+          const nextStatus = collection === "lostPets" ? "found" : "adopted";
+          await ref.update({ status: nextStatus, updatedAt: now });
+        } else if (action === "hide") {
+          await ref.update({ status: "hidden", updatedAt: now });
+        } else {
+          throw new ApiError(400, "invalid-argument", "Unsupported moderation action.");
+        }
+        await db.collection("adminAuditLogs").doc().set({
+          action: `moderate_${collection}_${action}`,
+          actorUid: uid,
+          reason: postId,
+          createdAt: now,
+        });
+        return { updated: true, collection, postId, action };
+      }
+
+      const [lostSnap, adoptSnap] = await Promise.all([
+        db.collection("lostPets").orderBy("createdAt", "desc").limit(50).get(),
+        db.collection("adoptions").orderBy("createdAt", "desc").limit(50).get(),
+      ]);
+      return {
+        lostPets: lostSnap.docs.map((d) => ({
+          id: d.id,
+          name: String(d.get("petName") ?? ""),
+          area: String(d.get("area") ?? ""),
+          status: String(d.get("status") ?? "lost"),
+          reporterUid: String(d.get("reporterUid") ?? ""),
+        })),
+        adoptions: adoptSnap.docs.map((d) => ({
+          id: d.id,
+          name: String(d.get("petName") ?? ""),
+          area: String(d.get("area") ?? ""),
+          status: String(d.get("status") ?? "available"),
+          posterUid: String(d.get("posterUid") ?? ""),
+        })),
+      };
+    }),
+  );
+
+  // Phase 5 (Admin): Search/list recent bookings for operations.
+  app.post(
+    "/api/admin/bookings",
+    wrap(async ({ token }, data) => {
+      if (!isStaffToken(token)) {
+        throw new ApiError(403, "permission-denied", "Staff or admin privileges are required.");
+      }
+      const query = typeof data.query === "string" ? data.query.trim().toLowerCase() : "";
+      const snap = await db.collection("bookings").orderBy("updatedAt", "desc").limit(100).get();
+      const rows = snap.docs
+        .map((d) => {
+          const prov = (d.get("providerSnapshot") as Record<string, unknown> | undefined) ?? {};
+          const svc = (d.get("serviceSnapshot") as Record<string, unknown> | undefined) ?? {};
+          const pet = (d.get("petSnapshot") as Record<string, unknown> | undefined) ?? {};
+          return {
+            id: d.id,
+            status: String(d.get("status") ?? ""),
+            ownerUid: String(d.get("ownerUid") ?? ""),
+            providerUid: String(d.get("providerUid") ?? ""),
+            businessName: String(prov.businessName ?? ""),
+            dateKey: String(prov.slotDateKey ?? ""),
+            timeLabel: String(prov.slotTimeLabel ?? ""),
+            serviceName: String(svc.name ?? ""),
+            petName: String(pet.name ?? ""),
+          };
+        })
+        .filter((r) => {
+          if (!query) return true;
+          return (
+            r.id.toLowerCase().includes(query) ||
+            r.ownerUid.toLowerCase().includes(query) ||
+            r.providerUid.toLowerCase().includes(query) ||
+            r.businessName.toLowerCase().includes(query) ||
+            r.petName.toLowerCase().includes(query)
+          );
+        });
+      return { bookings: rows };
+    }),
+  );
+
+  // Phase 5 (Provider): Reply to a customer review on the caller's own provider listing.
+  app.post(
+    "/api/replyToReview",
+    wrap(async ({ uid }, data) => {
+      const reviewId = requireNonEmptyString(data.reviewId, "reviewId");
+      const reply = typeof data.reply === "string" ? data.reply.trim().slice(0, 400) : "";
+      if (reply.length < 2) {
+        throw new ApiError(400, "invalid-argument", "Reply must be at least 2 characters.");
+      }
+      const reviewRef = db.collection("providers").doc(uid).collection("reviews").doc(reviewId);
+      const snap = await reviewRef.get();
+      if (!snap.exists) {
+        throw new ApiError(404, "not-found", "Review not found on your listing.");
+      }
+      await reviewRef.update({
+        providerReply: reply,
+        providerRepliedAt: FieldValue.serverTimestamp(),
+      });
+      return { updated: true, reviewId, providerReply: reply };
+    }),
+  );
+
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: { code: "not-found", message: "Endpoint not found." } });
   });

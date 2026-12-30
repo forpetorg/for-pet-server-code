@@ -1048,4 +1048,90 @@ describe("Express API endpoints", () => {
     });
     assert.equal(resUnique.status, 200);
   });
+
+  test("Phase 5: admin auditLogs, appConfig (admin-only write), communityModeration, bookings, and provider replyToReview", async () => {
+    db.seed("lostPets/lp1", {
+      petName: "Buddy",
+      area: "Kukatpally",
+      status: "lost",
+      reporterUid: "owner1",
+      createdAt: Timestamp.fromMillis(BASE_NOW),
+    });
+    db.seed("adoptions/ad1", {
+      petName: "Simba",
+      area: "Madhapur",
+      status: "available",
+      posterUid: "owner1",
+      createdAt: Timestamp.fromMillis(BASE_NOW),
+    });
+    db.seed("providers/prov1/reviews/rev1", {
+      authorName: "Alice",
+      rating: 5,
+      comment: "Great care!",
+      createdAt: Timestamp.fromMillis(BASE_NOW),
+    });
+    db.seed("bookings/bkAdminSearch", {
+      ownerUid: "owner1",
+      providerUid: "prov1",
+      status: "confirmed",
+      serviceSnapshot: { name: "Bath" },
+      petSnapshot: { name: "Bruno" },
+      providerSnapshot: { businessName: "Deccan Paws", slotDateKey: "2026-12-26", slotTimeLabel: "10:00 AM" },
+      updatedAt: Timestamp.fromMillis(BASE_NOW),
+    });
+
+    // appConfig: staff can read, only full admin can write
+    const staffReadCfg = await callApi("/api/admin/appConfig", "token-staff", { mode: "get" });
+    assert.equal(staffReadCfg.status, 200);
+    const staffWriteCfg = await callApi("/api/admin/appConfig", "token-staff", {
+      mode: "update",
+      bookingEnabled: false,
+    });
+    assert.equal(staffWriteCfg.status, 403);
+    const adminWriteCfg = await callApi("/api/admin/appConfig", "token-admin", {
+      mode: "update",
+      bookingEnabled: false,
+      announcementText: "Maintenance tonight",
+      minVersionCode: 2,
+    });
+    assert.equal(adminWriteCfg.status, 200);
+    assert.equal(adminWriteCfg.json.data.bookingEnabled, false);
+    assert.equal(adminWriteCfg.json.data.minVersionCode, 2);
+
+    // Community moderation: list and resolve
+    const modList = await callApi("/api/admin/communityModeration", "token-staff", {});
+    assert.equal(modList.status, 200);
+    assert.equal(modList.json.data.lostPets.length, 1);
+    assert.equal(modList.json.data.adoptions.length, 1);
+    const modResolve = await callApi("/api/admin/communityModeration", "token-staff", {
+      collection: "lostPets",
+      postId: "lp1",
+      action: "resolve",
+    });
+    assert.equal(modResolve.status, 200);
+    assert.equal(db.readRaw("lostPets/lp1").status, "found");
+
+    // Admin bookings search
+    const bkList = await callApi("/api/admin/bookings", "token-staff", { query: "adminsearch" });
+    assert.equal(bkList.status, 200);
+    assert.ok(bkList.json.data.bookings.some((b) => b.id === "bkAdminSearch"));
+
+    // Admin audit logs
+    const logs = await callApi("/api/admin/auditLogs", "token-staff", { limit: 20 });
+    assert.equal(logs.status, 200);
+    assert.ok(logs.json.data.logs.length >= 2);
+
+    // Provider reply to review
+    const badReply = await callApi("/api/replyToReview", "token-owner1", {
+      reviewId: "rev1",
+      reply: "Fake reply",
+    });
+    assert.equal(badReply.status, 404);
+    const okReply = await callApi("/api/replyToReview", "token-prov1", {
+      reviewId: "rev1",
+      reply: "Thank you for visiting!",
+    });
+    assert.equal(okReply.status, 200);
+    assert.equal(db.readRaw("providers/prov1/reviews/rev1").providerReply, "Thank you for visiting!");
+  });
 });
