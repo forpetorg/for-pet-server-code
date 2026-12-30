@@ -362,8 +362,8 @@ describe("Express API endpoints", () => {
       "token-owner2": { uid: "owner2" },
       "token-prov1": { uid: "prov1" },
       "token-other": { uid: "other" },
-      "token-staff": { uid: "staff1", staff: true },
-      "token-admin": { uid: "admin1", admin: true },
+      "token-staff": { uid: "staff1", staff: true, email_verified: true },
+      "token-admin": { uid: "admin1", admin: true, email_verified: true },
     };
 
     const app = createApp({

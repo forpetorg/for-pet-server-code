@@ -1999,20 +1999,24 @@ export function createApp(deps: AppDeps): Express {
 
       const now = FieldValue.serverTimestamp();
       const notified: Array<{ ownerUid: string; bookingId: string }> = [];
-      await commitInChunks(
-        stale.map((doc) => (batch: WriteBatch) => {
-          batch.update(doc.ref, {
+      for (const doc of stale) {
+        await db.runTransaction(async (tx) => {
+          const fresh = await tx.get(doc.ref);
+          if (!fresh.exists || fresh.get("status") !== "waiting") return;
+          const freshCreatedMs = toMillis(fresh.get("createdAt"));
+          if (freshCreatedMs === null || freshCreatedMs > cutoffMs) return;
+          tx.update(doc.ref, {
             status: "declined",
             declineReason: `Request expired after ${maxAgeHours} hours without a response.`,
             respondedAt: now,
             updatedAt: now,
           });
-          const ownerUid = doc.get("ownerUid");
+          const ownerUid = fresh.get("ownerUid");
           if (typeof ownerUid === "string" && ownerUid.length > 0) {
             notified.push({ ownerUid, bookingId: doc.id });
           }
-        }),
-      );
+        });
+      }
 
       for (const item of notified) {
         void sendPushToUser(
@@ -2024,11 +2028,11 @@ export function createApp(deps: AppDeps): Express {
         );
       }
 
-      if (stale.length > 0) {
+      if (notified.length > 0) {
         await db.collection("adminAuditLogs").doc().set({
           action: "expire_stale_requests",
           actorUid: uid,
-          expiredCount: stale.length,
+          expiredCount: notified.length,
           maxAgeHours,
           createdAt: now,
         });
@@ -2137,23 +2141,52 @@ export function createApp(deps: AppDeps): Express {
   app.post(
     "/api/redeemLoyaltyPoints",
     wrap(async ({ uid }, data) => {
-      const rawPoints = typeof data.points === "number" ? Math.round(data.points) : 50;
-      if (rawPoints < 50 || rawPoints % 50 !== 0) {
-        throw new ApiError(400, "invalid-argument", "Points must be a multiple of 50 (minimum 50).");
+      const pointsInput = data.points === undefined ? 50 : data.points;
+      if (
+        typeof pointsInput !== "number" ||
+        !Number.isInteger(pointsInput) ||
+        pointsInput < 50 ||
+        pointsInput % 50 !== 0
+      ) {
+        throw new ApiError(
+          400,
+          "invalid-argument",
+          "Points must be an integer multiple of 50 (minimum 50).",
+        );
       }
+      const rawPoints = pointsInput;
       const discountInr = rawPoints; // 1 point = ₹1 off partner perk voucher
+      const rawIdempotencyKey =
+        typeof data.idempotencyKey === "string"
+          ? data.idempotencyKey.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64)
+          : "";
       const userRef = db.collection("users").doc(uid);
-      const voucherRef = userRef.collection("vouchers").doc();
-      const code = `FP-${voucherRef.id.slice(0, 6).toUpperCase()}`;
+      const voucherRef = rawIdempotencyKey
+        ? userRef.collection("vouchers").doc(`idem_${rawIdempotencyKey}`)
+        : userRef.collection("vouchers").doc();
+      const code = `FP-${voucherRef.id.slice(-6).toUpperCase()}`;
 
       let remainingPoints = 0;
+      let resolvedCode = code;
+      let resolvedPointsSpent = rawPoints;
+      let resolvedDiscountInr = discountInr;
       await db.runTransaction(async (tx) => {
-        const userSnap = await tx.get(userRef);
+        const [userSnap, existingVoucher] = await Promise.all([
+          tx.get(userRef),
+          rawIdempotencyKey ? tx.get(voucherRef) : Promise.resolve(null),
+        ]);
         if (!userSnap.exists) {
           throw new ApiError(404, "not-found", "User profile not found.");
         }
         const currentPoints =
           typeof userSnap.get("loyaltyPoints") === "number" ? userSnap.get("loyaltyPoints") : 0;
+        if (existingVoucher?.exists) {
+          resolvedCode = String(existingVoucher.get("code") ?? code);
+          resolvedPointsSpent = Number(existingVoucher.get("pointsSpent") ?? rawPoints);
+          resolvedDiscountInr = Number(existingVoucher.get("discountInr") ?? discountInr);
+          remainingPoints = currentPoints;
+          return;
+        }
         if (currentPoints < rawPoints) {
           throw new ApiError(
             400,
@@ -2176,7 +2209,12 @@ export function createApp(deps: AppDeps): Express {
         });
       });
 
-      return { code, pointsSpent: rawPoints, discountInr, remainingPoints };
+      return {
+        code: resolvedCode,
+        pointsSpent: resolvedPointsSpent,
+        discountInr: resolvedDiscountInr,
+        remainingPoints,
+      };
     }),
   );
 
