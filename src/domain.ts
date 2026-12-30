@@ -23,6 +23,7 @@ export const CHAT_ALLOWED_BOOKING_STATUSES = new Set([
 
 export interface AuthTokenClaims {
   uid: string;
+  email_verified?: unknown;
   staff?: unknown;
   admin?: unknown;
   [key: string]: unknown;
@@ -46,7 +47,11 @@ export function requireNonEmptyString(value: unknown, fieldName: string): string
 }
 
 export function isStaffToken(token: AuthTokenClaims | undefined | null): boolean {
-  return Boolean(token && (token.staff === true || token.admin === true));
+  return Boolean(
+    token &&
+      token.email_verified === true &&
+      (token.staff === true || token.admin === true),
+  );
 }
 
 export function isProviderApprovedAndActive(providerData: DocumentData | undefined | null): boolean {

@@ -48,6 +48,7 @@ export interface AppDeps {
   db: Firestore;
   verifyIdToken: (idToken: string, checkRevoked?: boolean) => Promise<AuthTokenClaims>;
   deleteAuthUser: (uid: string) => Promise<void>;
+  getAuthUser?: (uid: string) => Promise<{ emailVerified: boolean } | null>;
   sendMulticast: (message: MulticastMessageLike) => Promise<MulticastResponseLike>;
   nowMs?: () => number;
   allowedOrigins?: string[];
@@ -71,7 +72,7 @@ function normalizeEmailKey(raw: unknown): string {
 }
 
 export function createApp(deps: AppDeps): Express {
-  const { db, verifyIdToken, deleteAuthUser, sendMulticast } = deps;
+  const { db, verifyIdToken, deleteAuthUser, getAuthUser, sendMulticast } = deps;
   const nowMs = deps.nowMs ?? (() => Date.now());
   const rateLimitMax = deps.rateLimitMaxRequests ?? 60;
   const allowedOrigins =
@@ -1450,6 +1451,16 @@ export function createApp(deps: AppDeps): Express {
           "invalid-argument",
           "Decision must be either 'approved' or 'rejected'.",
         );
+      }
+      if (decision === "approved" && getAuthUser) {
+        const providerAuthUser = await getAuthUser(providerUid).catch(() => null);
+        if (!providerAuthUser?.emailVerified) {
+          throw new ApiError(
+            400,
+            "failed-precondition",
+            "Cannot approve a provider listing until the provider's email is verified.",
+          );
+        }
       }
       const cleanReason = typeof data.reason === "string" ? data.reason.trim().slice(0, 240) : "";
       const allowDuplicate = data.allowDuplicate === true;

@@ -27,6 +27,14 @@ async function main() {
     ? await auth.getUserByEmail(target)
     : await auth.getUser(target);
 
+  if (!user.emailVerified) {
+    console.error(
+      `Refusing to grant admin + staff claims to ${user.email ?? user.uid} (uid=${user.uid}): email is not verified.`,
+    );
+    console.error("Verify the account's email address first, then re-run this script.");
+    process.exit(1);
+  }
+
   const existingClaims = user.customClaims ?? {};
   await auth.setCustomUserClaims(user.uid, { ...existingClaims, admin: true, staff: true });
   console.log(`Granted admin + staff claims to ${user.email ?? user.uid} (uid=${user.uid}).`);

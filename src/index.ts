@@ -33,6 +33,10 @@ const app = createApp({
     return decoded as unknown as AuthTokenClaims;
   },
   deleteAuthUser: (uid) => auth.deleteUser(uid),
+  getAuthUser: async (uid) => {
+    const user = await auth.getUser(uid);
+    return { emailVerified: user.emailVerified === true };
+  },
   sendMulticast: (message) => messaging.sendEachForMulticast(message),
 });
 
