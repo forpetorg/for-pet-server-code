@@ -62,7 +62,10 @@ function normalizePhoneKey(raw: unknown): string {
   if (typeof raw !== "string") return "";
   const digits = raw.replace(/\D/g, "");
   if (digits.length < 7) return "";
-  return digits.length > 10 ? digits.slice(-10) : digits;
+  // Canonicalize bare 10-digit local numbers to default India (+91) while preserving
+  // full international country codes so +44 and +91 with the same suffix stay distinct.
+  if (digits.length === 10 && !raw.trim().startsWith("+")) return `91${digits}`;
+  return digits;
 }
 
 function normalizeEmailKey(raw: unknown): string {
@@ -1369,6 +1372,19 @@ export function createApp(deps: AppDeps): Express {
             "Only booking participants can send messages.",
           );
         }
+        if (existingMsgSnap && existingMsgSnap.exists) {
+          const prevSender = existingMsgSnap.get("senderUid");
+          const prevText = existingMsgSnap.get("text");
+          if (prevSender === uid && prevText === text) {
+            duplicate = true;
+            return;
+          }
+          throw new ApiError(
+            409,
+            "already-exists",
+            "A message with this ID was already sent with different content.",
+          );
+        }
         if (booking.ownerDeleted === true || booking.providerDeleted === true) {
           throw new ApiError(
             400,
@@ -1382,11 +1398,6 @@ export function createApp(deps: AppDeps): Express {
             "failed-precondition",
             "Chat is closed for declined or cancelled bookings.",
           );
-        }
-
-        if (existingMsgSnap && existingMsgSnap.exists) {
-          duplicate = true;
-          return;
         }
 
         const userDocName =
@@ -1930,7 +1941,10 @@ export function createApp(deps: AppDeps): Express {
             "This provider is currently unavailable for rescheduling.",
           );
         }
-        if (!newSlotSnap.exists || newSlotSnap.get("status") !== "open") {
+        const oldRefSet = new Set(oldSlotRefs.map((r) => r.id));
+        const newSlotStatus = newSlotSnap.exists ? newSlotSnap.get("status") : null;
+        const heldBySelf = booking.status === "confirmed" && oldRefSet.has(newSlotId) && newSlotStatus === "booked";
+        if (!newSlotSnap.exists || (newSlotStatus !== "open" && !heldBySelf)) {
           throw new ApiError(400, "failed-precondition", "The selected new slot is not available.");
         }
         const currentNowMs = nowMs();
@@ -1955,26 +1969,23 @@ export function createApp(deps: AppDeps): Express {
         const now = FieldValue.serverTimestamp();
         const otherConfirmed = confirmedSnap.docs.map((d) => ({ id: d.id, data: d.data() }));
 
-        if (booking.status === "confirmed") {
-          for (const other of otherConfirmed) {
-            if (other.id === bookingId) continue;
-            const otherInterval = resolveBookingIntervalMs(other.data);
-            if (
-              otherInterval &&
-              intervalsOverlap(newStartMs, newEndMs, otherInterval.startMs, otherInterval.endMs)
-            ) {
-              throw new ApiError(
-                400,
-                "failed-precondition",
-                "This time overlaps another confirmed booking.",
-              );
-            }
+        for (const other of otherConfirmed) {
+          if (other.id === bookingId) continue;
+          const otherInterval = resolveBookingIntervalMs(other.data);
+          if (
+            otherInterval &&
+            intervalsOverlap(newStartMs, newEndMs, otherInterval.startMs, otherInterval.endMs)
+          ) {
+            throw new ApiError(
+              400,
+              "failed-precondition",
+              "This time overlaps another confirmed booking.",
+            );
           }
         }
 
         const newBlockedSlotIds: string[] = [];
         if (booking.status === "confirmed") {
-          const oldRefSet = new Set(oldSlotRefs.map((r) => r.id));
           for (const oldSnap of oldSlotSnaps) {
             if (!oldSnap.exists || oldSnap.get("status") !== "booked") continue;
             const oldStartMs = toMillis(oldSnap.get("startAt"));
