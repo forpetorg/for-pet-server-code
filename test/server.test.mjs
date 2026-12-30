@@ -974,4 +974,78 @@ describe("Express API endpoints", () => {
     assert.equal(expStale.json.data.expiredCount, 1);
     assert.equal(db.readRaw("bookings/bkStale").status, "declined");
   });
+
+  test("admin/reviewProvider blocks duplicate business phone and duplicate email across approved providers", async () => {
+    db.seed("users/prov1", { name: "Clinic One", email: "clinic@example.com" });
+    db.seed("providers/prov1", {
+      ownerUid: "prov1",
+      businessName: "Clinic One",
+      approvalStatus: "approved",
+      isActive: true,
+    });
+    db.seed("providers/prov1/private/verification", {
+      providerUid: "prov1",
+      businessPhone: "+91 98765 43210",
+    });
+
+    // Candidate 2: different account email, SAME normalized phone
+    db.seed("users/dupPhone", { name: "Clinic Two", email: "other@example.com" });
+    db.seed("providers/dupPhone", {
+      ownerUid: "dupPhone",
+      businessName: "Clinic Two",
+      approvalStatus: "pending",
+      isActive: false,
+      verificationSubmitted: true,
+    });
+    db.seed("providers/dupPhone/private/verification", {
+      providerUid: "dupPhone",
+      businessPhone: "9876543210",
+    });
+
+    const resPhone = await callApi("/api/admin/reviewProvider", "token-staff", {
+      providerUid: "dupPhone",
+      decision: "approved",
+    });
+    assert.equal(resPhone.status, 409);
+
+    // Candidate 3: different phone, SAME normalized email
+    db.seed("users/dupEmail", { name: "Clinic Three", email: "  CLINIC@Example.com  " });
+    db.seed("providers/dupEmail", {
+      ownerUid: "dupEmail",
+      businessName: "Clinic Three",
+      approvalStatus: "pending",
+      isActive: false,
+      verificationSubmitted: true,
+    });
+    db.seed("providers/dupEmail/private/verification", {
+      providerUid: "dupEmail",
+      businessPhone: "+919000011111",
+    });
+
+    const resEmail = await callApi("/api/admin/reviewProvider", "token-staff", {
+      providerUid: "dupEmail",
+      decision: "approved",
+    });
+    assert.equal(resEmail.status, 409);
+
+    // Candidate 4: unique phone and unique email succeeds
+    db.seed("users/uniqueProv", { name: "Unique Vet", email: "unique@example.com" });
+    db.seed("providers/uniqueProv", {
+      ownerUid: "uniqueProv",
+      businessName: "Unique Vet",
+      approvalStatus: "pending",
+      isActive: false,
+      verificationSubmitted: true,
+    });
+    db.seed("providers/uniqueProv/private/verification", {
+      providerUid: "uniqueProv",
+      businessPhone: "+919000022222",
+    });
+
+    const resUnique = await callApi("/api/admin/reviewProvider", "token-staff", {
+      providerUid: "uniqueProv",
+      decision: "approved",
+    });
+    assert.equal(resUnique.status, 200);
+  });
 });

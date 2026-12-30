@@ -57,6 +57,19 @@ export interface AppDeps {
 const MAX_BATCH_WRITES = 400;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 
+function normalizePhoneKey(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length < 7) return "";
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
+function normalizeEmailKey(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const clean = raw.trim().toLowerCase();
+  return clean.includes("@") ? clean : "";
+}
+
 export function createApp(deps: AppDeps): Express {
   const { db, verifyIdToken, deleteAuthUser, sendMulticast } = deps;
   const nowMs = deps.nowMs ?? (() => Date.now());
@@ -1439,6 +1452,7 @@ export function createApp(deps: AppDeps): Express {
         );
       }
       const cleanReason = typeof data.reason === "string" ? data.reason.trim().slice(0, 240) : "";
+      const allowDuplicate = data.allowDuplicate === true;
       const rejectionReason =
         decision === "approved"
           ? ""
@@ -1446,6 +1460,7 @@ export function createApp(deps: AppDeps): Express {
 
       const providerRef = db.collection("providers").doc(providerUid);
       const verificationRef = providerRef.collection("private").doc("verification");
+      const userRef = db.collection("users").doc(providerUid);
       const declinedWaitingNotifications: Array<{ uid: string; bookingId: string }> = [];
       const cancelledConfirmedNotifications: Array<{ uid: string; bookingId: string }> = [];
 
@@ -1460,12 +1475,20 @@ export function createApp(deps: AppDeps): Express {
           .collection("bookings")
           .where("providerUid", "==", providerUid)
           .where("status", "==", "confirmed");
-        const [providerSnap, verificationSnap, waitingSnap, confirmedSnap] = await Promise.all([
-          tx.get(providerRef),
-          tx.get(verificationRef),
-          decision === "rejected" ? tx.get(waitingQuery) : Promise.resolve(null),
-          decision === "rejected" ? tx.get(confirmedQuery) : Promise.resolve(null),
-        ]);
+        const approvedProvidersQuery = db
+          .collection("providers")
+          .where("approvalStatus", "==", "approved");
+        const [providerSnap, verificationSnap, userSnap, waitingSnap, confirmedSnap, approvedSnap] =
+          await Promise.all([
+            tx.get(providerRef),
+            tx.get(verificationRef),
+            decision === "approved" && !allowDuplicate ? tx.get(userRef) : Promise.resolve(null),
+            decision === "rejected" ? tx.get(waitingQuery) : Promise.resolve(null),
+            decision === "rejected" ? tx.get(confirmedQuery) : Promise.resolve(null),
+            decision === "approved" && !allowDuplicate
+              ? tx.get(approvedProvidersQuery)
+              : Promise.resolve(null),
+          ]);
         if (!providerSnap.exists) {
           throw new ApiError(404, "not-found", "Provider listing not found.");
         }
@@ -1475,6 +1498,51 @@ export function createApp(deps: AppDeps): Express {
             "failed-precondition",
             "Cannot approve a provider listing without verification details.",
           );
+        }
+
+        if (decision === "approved" && !allowDuplicate && approvedSnap && !approvedSnap.empty) {
+          const candidatePhoneKey = normalizePhoneKey(verificationSnap.get("businessPhone"));
+          const candidateEmailKey = normalizeEmailKey(userSnap?.get("email"));
+          const others = approvedSnap.docs.filter((d) => d.id !== providerUid);
+          if (others.length > 0 && (candidatePhoneKey || candidateEmailKey)) {
+            const otherReads = await Promise.all(
+              others.map(async (otherDoc) => {
+                const [otherVer, otherUser] = await Promise.all([
+                  candidatePhoneKey
+                    ? tx.get(otherDoc.ref.collection("private").doc("verification"))
+                    : Promise.resolve(null),
+                  candidateEmailKey
+                    ? tx.get(db.collection("users").doc(otherDoc.id))
+                    : Promise.resolve(null),
+                ]);
+                return { id: otherDoc.id, otherVer, otherUser };
+              }),
+            );
+            for (const item of otherReads) {
+              if (
+                candidatePhoneKey &&
+                item.otherVer?.exists &&
+                normalizePhoneKey(item.otherVer.get("businessPhone")) === candidatePhoneKey
+              ) {
+                throw new ApiError(
+                  409,
+                  "already-exists",
+                  "Another approved provider is already using this business phone number.",
+                );
+              }
+              if (
+                candidateEmailKey &&
+                item.otherUser?.exists &&
+                normalizeEmailKey(item.otherUser.get("email")) === candidateEmailKey
+              ) {
+                throw new ApiError(
+                  409,
+                  "already-exists",
+                  "Another approved provider is already using this email address.",
+                );
+              }
+            }
+          }
         }
 
         const currentMs = nowMs();
@@ -1598,6 +1666,12 @@ export function createApp(deps: AppDeps): Express {
     wrap(async ({ uid }) => {
       const userRef = db.collection("users").doc(uid);
       const providerRef = db.collection("providers").doc(uid);
+      const deletionRef = db.collection("accountDeletions").doc(uid);
+      // Write a retry marker first so a failed final step leaves a clear pending state.
+      await deletionRef.set(
+        { uid, status: "pending", startedAt: FieldValue.serverTimestamp() },
+        { merge: true },
+      );
 
       const ownerBookingsSnap = await db
         .collection("bookings")
@@ -1768,9 +1842,14 @@ export function createApp(deps: AppDeps): Express {
       } catch (err: unknown) {
         const code = (err as { code?: string } | null)?.code;
         if (code !== "auth/user-not-found") {
-          throw err;
+          throw new ApiError(
+            500,
+            "internal",
+            "Your account data was removed, but sign-in could not be closed yet. Please retry deletion.",
+          );
         }
       }
+      await deletionRef.delete();
       return { deleted: true };
     }),
   );
