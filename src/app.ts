@@ -2193,10 +2193,11 @@ export function createApp(deps: AppDeps): Express {
     "/api/exportAccountData",
     wrap(async ({ uid }) => {
       const userRef = db.collection("users").doc(uid);
-      const [userSnap, petsSnap, ownerBookingsSnap, providerBookingsSnap, lostSnap, adoptSnap, ticketsSnap] =
+      const [userSnap, petsSnap, vouchersSnap, ownerBookingsSnap, providerBookingsSnap, lostSnap, adoptSnap, ticketsSnap] =
         await Promise.all([
           userRef.get(),
           userRef.collection("pets").get(),
+          userRef.collection("vouchers").get(),
           db.collection("bookings").where("ownerUid", "==", uid).get(),
           db.collection("bookings").where("providerUid", "==", uid).get(),
           db.collection("lostPets").where("reporterUid", "==", uid).get(),
@@ -2217,6 +2218,7 @@ export function createApp(deps: AppDeps): Express {
         uid,
         profile: userSnap.exists ? stripPhoto(userSnap.data() as Record<string, unknown>) : null,
         pets: petsSnap.docs.map((d) => ({ id: d.id, ...stripPhoto(d.data() as Record<string, unknown>) })),
+        vouchers: vouchersSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
         ownerBookings: ownerBookingsSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
         providerBookings: providerBookingsSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
         lostPets: lostSnap.docs.map((d) => ({ id: d.id, ...stripPhoto(d.data() as Record<string, unknown>) })),
