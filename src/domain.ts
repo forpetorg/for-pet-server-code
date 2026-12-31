@@ -63,16 +63,17 @@ export function validateDurationMinutes(value: unknown): number {
   if (
     typeof value !== "number" ||
     !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
     value < 1 ||
     value > MAX_DURATION_MINUTES
   ) {
     throw new ApiError(
       400,
       "failed-precondition",
-      "Service duration must be between 1 and 1440 minutes.",
+      "Service duration must be a whole number between 1 and 1440 minutes.",
     );
   }
-  return Math.round(value);
+  return value;
 }
 
 export function toMillis(value: unknown): number | null {
