@@ -15,6 +15,7 @@ import {
   CHANNEL_CHAT,
   CHAT_ALLOWED_BOOKING_STATUSES,
   DEFAULT_DURATION_MINUTES,
+  MAX_DURATION_MINUTES,
   PHONE_GRACE_MS,
   intervalsOverlap,
   isProviderApprovedAndActive,
@@ -109,6 +110,12 @@ export function createApp(deps: AppDeps): Express {
       if (rateBuckets.size > 5_000) {
         for (const [k, v] of rateBuckets) {
           if (now >= v.resetAt) rateBuckets.delete(k);
+        }
+        // Hard cap: evict oldest entries if all buckets are still active.
+        while (rateBuckets.size > 5_000) {
+          const oldestKey = rateBuckets.keys().next().value;
+          if (oldestKey === undefined) break;
+          rateBuckets.delete(oldestKey);
         }
       }
       return;
@@ -663,11 +670,11 @@ export function createApp(deps: AppDeps): Express {
           tx.get(overlappingSlotsQuery),
         ]);
 
-        if (!providerSnap.exists || providerSnap.get("approvalStatus") !== "approved") {
+        if (!providerSnap.exists || !isProviderApprovedAndActive(providerSnap.data())) {
           throw new ApiError(
             400,
             "failed-precondition",
-            "This provider listing is not approved for bookings yet.",
+            "This provider listing is not currently active for bookings.",
           );
         }
         if (!slotSnap.exists) {
@@ -1575,8 +1582,8 @@ export function createApp(deps: AppDeps): Express {
 
         const slotRefById = new Map<string, FirebaseFirestore.DocumentReference>();
         for (const cDoc of futureConfirmedDocs) {
-          const slotIds = Array.isArray(cDoc.get("bookedSlotIds"))
-            ? (cDoc.get("bookedSlotIds") as string[])
+          const slotIds = Array.isArray(cDoc.get("blockedSlotIds"))
+            ? (cDoc.get("blockedSlotIds") as string[])
             : [];
           const primarySlotId = cDoc.get("slotId");
           for (const sid of [...slotIds, ...(typeof primarySlotId === "string" ? [primarySlotId] : [])]) {
@@ -1835,6 +1842,7 @@ export function createApp(deps: AppDeps): Express {
         deleteCollectionDocs(userRef.collection("pets")),
         deleteCollectionDocs(userRef.collection("savedProviders")),
         deleteCollectionDocs(userRef.collection("fcmTokens")),
+        deleteCollectionDocs(userRef.collection("vouchers")),
         deleteCollectionDocs(providerRef.collection("services")),
         deleteCollectionDocs(providerRef.collection("openTimes")),
         deleteCollectionDocs(providerRef.collection("reviews")),
@@ -1961,9 +1969,10 @@ export function createApp(deps: AppDeps): Express {
           throw new ApiError(400, "failed-precondition", "The new slot must be in the future.");
         }
 
+        const rawDuration = booking.serviceSnapshot?.durationMinutes;
         const durationMinutes =
-          typeof booking.serviceSnapshot?.durationMinutes === "number"
-            ? booking.serviceSnapshot.durationMinutes
+          typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration >= 1 && rawDuration <= MAX_DURATION_MINUTES
+            ? rawDuration
             : DEFAULT_DURATION_MINUTES;
         const newEndMs = newStartMs + durationMinutes * 60_000;
         const now = FieldValue.serverTimestamp();
@@ -2022,7 +2031,7 @@ export function createApp(deps: AppDeps): Express {
         newDateKey = String(newSlotSnap.get("dateKey") ?? "");
         newTimeLabel = String(newSlotSnap.get("timeLabel") ?? "");
         const prevProviderSnap = (booking.providerSnapshot as Record<string, unknown> | undefined) ?? {};
-        tx.update(bookingRef, {
+        const bookingUpdate: Record<string, unknown> = {
           slotId: newSlotId,
           blockedSlotIds: newBlockedSlotIds,
           providerSnapshot: {
@@ -2035,7 +2044,11 @@ export function createApp(deps: AppDeps): Express {
           rescheduledBy: isOwner ? "owner" : "provider",
           rescheduledAt: now,
           updatedAt: now,
-        });
+        };
+        if (booking.status === "confirmed") {
+          bookingUpdate.ownerPhoneExpiresAt = Timestamp.fromMillis(newEndMs + PHONE_GRACE_MS);
+        }
+        tx.update(bookingRef, bookingUpdate);
         notifyUid = isOwner ? booking.providerUid : booking.ownerUid;
       });
 
@@ -2123,7 +2136,8 @@ export function createApp(deps: AppDeps): Express {
       }
       const ticketId = typeof data.ticketId === "string" ? data.ticketId.trim() : "";
       const newStatus = typeof data.status === "string" ? data.status.trim() : "";
-      const adminNote = typeof data.adminNote === "string" ? data.adminNote.trim().slice(0, 400) : "";
+      const hasAdminNote = typeof data.adminNote === "string";
+      const adminNote = hasAdminNote ? (data.adminNote as string).trim().slice(0, 400) : "";
 
       if (ticketId && newStatus) {
         const allowedStatuses = new Set(["open", "in_progress", "resolved", "closed"]);
@@ -2136,12 +2150,15 @@ export function createApp(deps: AppDeps): Express {
           throw new ApiError(404, "not-found", "Support ticket not found.");
         }
         const now = FieldValue.serverTimestamp();
-        await ticketRef.update({
+        const ticketUpdate: Record<string, unknown> = {
           status: newStatus,
-          adminNote,
           updatedByUid: uid,
           updatedAt: now,
-        });
+        };
+        if (hasAdminNote) {
+          ticketUpdate.adminNote = adminNote;
+        }
+        await ticketRef.update(ticketUpdate);
         await db.collection("adminAuditLogs").doc().set({
           action: "update_support_ticket",
           actorUid: uid,
