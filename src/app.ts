@@ -1,5 +1,6 @@
+import crypto from "crypto";
 import cors from "cors";
-import express, { type Express, type Request, type Response } from "express";
+import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import {
   FieldValue,
   Timestamp,
@@ -15,16 +16,23 @@ import {
   CHANNEL_CHAT,
   CHAT_ALLOWED_BOOKING_STATUSES,
   DEFAULT_DURATION_MINUTES,
+  IDEMPOTENCY_KEY_REGEX,
   MAX_DURATION_MINUTES,
+  MAX_PRICE_INR,
+  MAX_REDEEM_POINTS,
   PHONE_GRACE_MS,
+  cleanText,
   intervalsOverlap,
   isProviderApprovedAndActive,
   isSlotCoveredByOtherConfirmedBooking,
   isStaffToken,
+  isVerifiedUserToken,
+  requireDocId,
   requireNonEmptyString,
   resolveBookingIntervalMs,
   toMillis,
   validateDurationMinutes,
+  validatePriceInr,
   type AuthTokenClaims,
 } from "./domain";
 
@@ -50,6 +58,11 @@ export interface AppDeps {
   verifyIdToken: (idToken: string, checkRevoked?: boolean) => Promise<AuthTokenClaims>;
   deleteAuthUser: (uid: string) => Promise<void>;
   getAuthUser?: (uid: string) => Promise<{ emailVerified: boolean } | null>;
+  setUserRoleByEmail?: (
+    email: string,
+    role: "staff" | "admin" | "revoke",
+    actorUid: string,
+  ) => Promise<{ uid: string; email: string; role: string }>;
   sendMulticast: (message: MulticastMessageLike) => Promise<MulticastResponseLike>;
   nowMs?: () => number;
   allowedOrigins?: string[];
@@ -76,7 +89,7 @@ function normalizeEmailKey(raw: unknown): string {
 }
 
 export function createApp(deps: AppDeps): Express {
-  const { db, verifyIdToken, deleteAuthUser, getAuthUser, sendMulticast } = deps;
+  const { db, verifyIdToken, deleteAuthUser, getAuthUser, setUserRoleByEmail, sendMulticast } = deps;
   const nowMs = deps.nowMs ?? (() => Date.now());
   const rateLimitMax = deps.rateLimitMaxRequests ?? 60;
   const allowedOrigins =
@@ -87,8 +100,18 @@ export function createApp(deps: AppDeps): Express {
       .filter(Boolean);
 
   const app = express();
+  app.disable("x-powered-by");
   // Trust Render's reverse proxy so req.ip reflects the real client IP for rate limiting.
   app.set("trust proxy", 1);
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    if (req.path.startsWith("/api/")) {
+      res.setHeader("Cache-Control", "no-store, private");
+    }
+    next();
+  });
   app.use(
     cors({
       origin(origin, callback) {
@@ -97,9 +120,24 @@ export function createApp(deps: AppDeps): Express {
         if (allowedOrigins.includes(origin)) return callback(null, true);
         return callback(null, false);
       },
+      methods: ["GET", "POST"],
+      allowedHeaders: ["Content-Type", "Authorization", "X-Firebase-AppCheck"],
+      maxAge: 600,
     }),
   );
   app.use(express.json({ limit: "64kb" }));
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof SyntaxError) {
+      res.status(400).json({ error: { code: "invalid-argument", message: "Malformed JSON body." } });
+      return;
+    }
+    const status = (err as { status?: number } | null)?.status;
+    if (status === 413) {
+      res.status(413).json({ error: { code: "invalid-argument", message: "Request body is too large." } });
+      return;
+    }
+    next(err);
+  });
 
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();
   function checkRateLimit(key: string, maxRequests = rateLimitMax) {
@@ -154,7 +192,12 @@ export function createApp(deps: AppDeps): Express {
   ): Promise<void> {
     if (!targetUid) return;
     try {
-      const snap = await db.collection("users").doc(targetUid).collection("fcmTokens").get();
+      const snap = await db
+        .collection("users")
+        .doc(targetUid)
+        .collection("fcmTokens")
+        .limit(20)
+        .get();
       if (snap.empty) return;
       const docs = snap.docs
         .map((d) => ({ ref: d.ref, token: d.get("token") }))
@@ -178,6 +221,7 @@ export function createApp(deps: AppDeps): Express {
             title,
             body,
             channelId,
+            recipientUid: targetUid,
             ...(bookingId ? { bookingId } : {}),
             ...(extraData ?? {}),
           },
@@ -204,7 +248,7 @@ export function createApp(deps: AppDeps): Express {
         await commitInChunks(staleRefs.map((ref) => (batch) => batch.delete(ref)));
       }
     } catch (err) {
-      console.warn("FCM push skipped:", err);
+      console.warn("FCM push skipped:", err instanceof Error ? err.message : "error");
     }
   }
 
@@ -254,6 +298,9 @@ export function createApp(deps: AppDeps): Express {
         checkRateLimit(`ip:${ipKey}`, rateLimitMax * 4);
         const authCtx = await requireAuthContext(req);
         checkRateLimit(`uid:${authCtx.uid}`, rateLimitMax);
+        if (Array.isArray(req.body)) {
+          throw new ApiError(400, "invalid-argument", "Request body must be a JSON object.");
+        }
         const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<
           string,
           unknown
@@ -264,7 +311,7 @@ export function createApp(deps: AppDeps): Express {
         if (err instanceof ApiError) {
           res.status(err.status).json({ error: { code: err.code, message: err.message } });
         } else {
-          console.error("Unhandled API error:", err);
+          console.error("Unhandled API error:", err instanceof Error ? err.message : "error");
           res.status(500).json({
             error: { code: "internal", message: "Something went wrong. Please try again." },
           });
@@ -277,12 +324,29 @@ export function createApp(deps: AppDeps): Express {
     res.json({ ok: true, service: "forpet-api" });
   });
 
-  app.get("/health/ready", async (_req, res) => {
+  let readyCache: { ok: boolean; expiresAt: number } | null = null;
+  app.get("/health/ready", async (req, res) => {
     try {
+      checkRateLimit(`ready:${req.ip || "unknown"}`, 30);
+      const now = nowMs();
+      if (readyCache && now < readyCache.expiresAt) {
+        res.status(readyCache.ok ? 200 : 503).json({
+          ok: readyCache.ok,
+          service: "forpet-api",
+          firestore: readyCache.ok ? "ready" : "unavailable",
+        });
+        return;
+      }
       await db.collection("providers").limit(1).get();
+      readyCache = { ok: true, expiresAt: now + 10_000 };
       res.json({ ok: true, service: "forpet-api", firestore: "ready" });
     } catch (err) {
-      console.error("Readiness check failed:", err);
+      if (err instanceof ApiError) {
+        res.status(err.status).json({ ok: false, service: "forpet-api", error: err.code });
+        return;
+      }
+      readyCache = { ok: false, expiresAt: nowMs() + 5_000 };
+      console.error("Readiness check failed:", err instanceof Error ? err.message : "error");
       res.status(503).json({ ok: false, service: "forpet-api", firestore: "unavailable" });
     }
   });
@@ -300,11 +364,12 @@ export function createApp(deps: AppDeps): Express {
         let computedMin: number | null = null;
         for (const doc of servicesSnap.docs) {
           const price = doc.get("priceInr");
-          if (typeof price === "number" && price > 0) {
-            if (computedMin === null || price < computedMin) computedMin = price;
+          if (typeof price === "number" && Number.isFinite(price) && price > 0 && price <= MAX_PRICE_INR) {
+            if (computedMin === null || price < computedMin) computedMin = Math.round(price);
           }
         }
         minPrice = computedMin;
+        if (providerSnap.get("startingPriceInr") === computedMin) return;
         tx.update(providerRef, {
           startingPriceInr: computedMin,
           updatedAt: FieldValue.serverTimestamp(),
@@ -316,20 +381,36 @@ export function createApp(deps: AppDeps): Express {
 
   app.post(
     "/api/createBookingRequest",
-    wrap(async ({ uid: ownerUid }, data) => {
-      const providerUid = requireNonEmptyString(data.providerUid, "providerUid");
-      const serviceId = requireNonEmptyString(data.serviceId, "serviceId");
-      const slotId = requireNonEmptyString(data.slotId, "slotId");
-      const petId = requireNonEmptyString(data.petId, "petId");
-      const rawNote = typeof data.note === "string" ? data.note.trim() : "";
-      const ownerNote = rawNote.slice(0, 300);
+    wrap(async ({ uid: ownerUid, token }, data) => {
+      if (!isVerifiedUserToken(token)) {
+        throw new ApiError(
+          403,
+          "permission-denied",
+          "Please verify your email address before creating a booking request.",
+        );
+      }
+      const providerUid = requireDocId(data.providerUid, "providerUid");
+      const serviceId = requireDocId(data.serviceId, "serviceId");
+      const slotId = requireDocId(data.slotId, "slotId");
+      const petId = requireDocId(data.petId, "petId");
+      const ownerNote = cleanText(data.note, 300);
+      if (data.expectedPriceInr !== undefined && data.expectedPriceInr !== null) {
+        if (typeof data.expectedPriceInr !== "number" || !Number.isFinite(data.expectedPriceInr)) {
+          throw new ApiError(400, "invalid-argument", "Invalid expectedPriceInr.");
+        }
+      }
+      if (data.expectedDurationMinutes !== undefined && data.expectedDurationMinutes !== null) {
+        if (
+          typeof data.expectedDurationMinutes !== "number" ||
+          !Number.isFinite(data.expectedDurationMinutes)
+        ) {
+          throw new ApiError(400, "invalid-argument", "Invalid expectedDurationMinutes.");
+        }
+      }
       const expectedPriceInr =
-        typeof data.expectedPriceInr === "number" && Number.isFinite(data.expectedPriceInr)
-          ? data.expectedPriceInr
-          : null;
+        typeof data.expectedPriceInr === "number" ? data.expectedPriceInr : null;
       const expectedDurationMinutes =
-        typeof data.expectedDurationMinutes === "number" &&
-        Number.isFinite(data.expectedDurationMinutes)
+        typeof data.expectedDurationMinutes === "number"
           ? Math.round(data.expectedDurationMinutes)
           : null;
 
@@ -430,10 +511,10 @@ export function createApp(deps: AppDeps): Express {
 
         const serviceData = serviceSnap.data() as DocumentData;
         const durationMinutes = validateDurationMinutes(serviceData.durationMinutes);
+        const authoritativePriceInr = validatePriceInr(serviceData.priceInr);
         if (
           expectedPriceInr !== null &&
-          typeof serviceData.priceInr === "number" &&
-          Math.abs(serviceData.priceInr - expectedPriceInr) > 0.001
+          Math.abs(authoritativePriceInr - expectedPriceInr) > 0.001
         ) {
           throw new ApiError(
             409,
@@ -1712,6 +1793,11 @@ export function createApp(deps: AppDeps): Express {
         for (const doc of ownerBookingsSnap.docs) {
           const status = doc.get("status");
           const slotStartMs = toMillis(doc.get("providerSnapshot")?.slotStartAt);
+          const rawPetSnap = doc.get("petSnapshot");
+          const prevPetSnap =
+            rawPetSnap && typeof rawPetSnap === "object"
+              ? { ...(rawPetSnap as Record<string, unknown>) }
+              : {};
           const updates: Record<string, unknown> = {
             ownerName: "Deleted user",
             ownerNote: "",
@@ -1719,12 +1805,21 @@ export function createApp(deps: AppDeps): Express {
             ownerPhoneExpiresAt: FieldValue.delete(),
             ownerDeleted: true,
             petSnapshot: {
+              ...prevPetSnap,
               name: "Pet",
               notes: "",
               allergies: "",
             },
             updatedAt: FieldValue.serverTimestamp(),
           };
+          const bookedProviderId = doc.get("providerUid");
+          if (typeof bookedProviderId === "string" && bookedProviderId.length > 0) {
+            ops.push((batch) => {
+              batch.delete(
+                db.collection("providers").doc(bookedProviderId).collection("customerNotes").doc(uid),
+              );
+            });
+          }
           if (status === "waiting") {
             updates.status = "cancelled";
             updates.cancelledAt = FieldValue.serverTimestamp();
@@ -1777,7 +1872,7 @@ export function createApp(deps: AppDeps): Express {
               }
             }
           }
-          ops.push((batch) => batch.set(doc.ref, updates, { merge: true }));
+          ops.push((batch) => batch.update(doc.ref, updates));
           ops.push((batch) => batch.delete(doc.ref.collection("private").doc("contact")));
 
           await deleteCollectionDocs(doc.ref.collection("messages"));
@@ -1790,7 +1885,7 @@ export function createApp(deps: AppDeps): Express {
               .doc(doc.id);
             const reviewSnap = await reviewRef.get();
             if (reviewSnap.exists) {
-              ops.push((batch) => batch.update(reviewRef, { authorName: "Deleted user" }));
+              ops.push((batch) => batch.update(reviewRef, { authorName: "Deleted user", petName: "" }));
             }
           }
         }
@@ -1810,8 +1905,16 @@ export function createApp(deps: AppDeps): Express {
         for (const doc of providerBookingsSnap.docs) {
           const status = doc.get("status");
           const slotStartMs = toMillis(doc.get("providerSnapshot")?.slotStartAt);
+          const rawProvSnap = doc.get("providerSnapshot");
+          const prevProvSnap =
+            rawProvSnap && typeof rawProvSnap === "object"
+              ? { ...(rawProvSnap as Record<string, unknown>) }
+              : {};
           const updates: Record<string, unknown> = {
-            providerSnapshot: { businessName: "Deleted provider" },
+            providerSnapshot: {
+              ...prevProvSnap,
+              businessName: "Deleted provider",
+            },
             ownerPhone: FieldValue.delete(),
             ownerPhoneExpiresAt: FieldValue.delete(),
             providerDeleted: true,
@@ -1832,7 +1935,7 @@ export function createApp(deps: AppDeps): Express {
                   : "This provider account was deleted.";
             }
           }
-          ops.push((batch) => batch.set(doc.ref, updates, { merge: true }));
+          ops.push((batch) => batch.update(doc.ref, updates));
           ops.push((batch) => batch.delete(doc.ref.collection("private").doc("contact")));
         }
         await commitInChunks(ops);
@@ -1887,9 +1990,16 @@ export function createApp(deps: AppDeps): Express {
   // Phase 4: Atomic booking reschedule (moves a waiting/confirmed booking to another open future slot).
   app.post(
     "/api/rescheduleBooking",
-    wrap(async ({ uid }, data) => {
-      const bookingId = requireNonEmptyString(data.bookingId, "bookingId");
-      const newSlotId = requireNonEmptyString(data.newSlotId, "newSlotId");
+    wrap(async ({ uid, token }, data) => {
+      if (!isVerifiedUserToken(token)) {
+        throw new ApiError(
+          403,
+          "permission-denied",
+          "Please verify your email address before rescheduling a booking.",
+        );
+      }
+      const bookingId = requireDocId(data.bookingId, "bookingId");
+      const newSlotId = requireDocId(data.newSlotId, "newSlotId");
       const bookingRef = db.collection("bookings").doc(bookingId);
       let notifyUid: string | null = null;
       let newTimeLabel = "";
@@ -1906,6 +2016,13 @@ export function createApp(deps: AppDeps): Express {
         if (!isOwner && !isProvider) {
           throw new ApiError(403, "permission-denied", "Only booking participants can reschedule.");
         }
+        if (booking.ownerDeleted === true || booking.providerDeleted === true) {
+          throw new ApiError(
+            400,
+            "failed-precondition",
+            "This booking cannot be rescheduled because an account was deleted.",
+          );
+        }
         if (booking.status !== "waiting" && booking.status !== "confirmed") {
           throw new ApiError(
             400,
@@ -1917,6 +2034,7 @@ export function createApp(deps: AppDeps): Express {
           throw new ApiError(400, "invalid-argument", "Choose a different time slot.");
         }
 
+        const configRef = db.collection("appConfig").doc("global");
         const providerRef = db.collection("providers").doc(booking.providerUid);
         const newSlotRef = providerRef.collection("openTimes").doc(newSlotId);
         const contactRef = bookingRef.collection("private").doc("contact");
@@ -1930,18 +2048,29 @@ export function createApp(deps: AppDeps): Express {
           .collection("bookings")
           .where("providerUid", "==", booking.providerUid)
           .where("status", "==", "confirmed");
-        const allOpenTimesQuery = providerRef.collection("openTimes");
+        const ownerConfirmedQuery = db
+          .collection("bookings")
+          .where("ownerUid", "==", booking.ownerUid)
+          .where("status", "==", "confirmed");
 
-        const [providerSnap, newSlotSnap, confirmedSnap, allOpenTimesSnap, contactSnap, ...oldSlotSnaps] =
+        const [configSnap, providerSnap, newSlotSnap, confirmedSnap, ownerConfirmedSnap, contactSnap, ...oldSlotSnaps] =
           await Promise.all([
+            tx.get(configRef),
             tx.get(providerRef),
             tx.get(newSlotRef),
             tx.get(confirmedQuery),
-            booking.status === "confirmed" ? tx.get(allOpenTimesQuery) : Promise.resolve(null),
+            tx.get(ownerConfirmedQuery),
             booking.status === "confirmed" ? tx.get(contactRef) : Promise.resolve(null),
             ...oldSlotRefs.map((r) => tx.get(r)),
           ]);
 
+        if (configSnap.exists && configSnap.get("bookingEnabled") === false) {
+          throw new ApiError(
+            503,
+            "unavailable",
+            "Booking changes are temporarily paused for maintenance.",
+          );
+        }
         if (!providerSnap.exists || !isProviderApprovedAndActive(providerSnap.data())) {
           throw new ApiError(
             400,
@@ -1975,6 +2104,13 @@ export function createApp(deps: AppDeps): Express {
             ? rawDuration
             : DEFAULT_DURATION_MINUTES;
         const newEndMs = newStartMs + durationMinutes * 60_000;
+        const targetOpenTimesQuery = providerRef
+          .collection("openTimes")
+          .where("startAt", ">=", Timestamp.fromMillis(newStartMs))
+          .where("startAt", "<", Timestamp.fromMillis(newEndMs));
+        const targetOpenTimesSnap =
+          booking.status === "confirmed" ? await tx.get(targetOpenTimesQuery) : null;
+
         const now = FieldValue.serverTimestamp();
         const otherConfirmed = confirmedSnap.docs.map((d) => ({ id: d.id, data: d.data() }));
 
@@ -1993,6 +2129,38 @@ export function createApp(deps: AppDeps): Express {
           }
         }
 
+        const petId = booking.petSnapshot?.petId;
+        if (typeof petId === "string" && petId.length > 0) {
+          for (const ownerDoc of ownerConfirmedSnap.docs) {
+            if (ownerDoc.id === bookingId) continue;
+            if (ownerDoc.get("petSnapshot")?.petId !== petId) continue;
+            const otherInterval = resolveBookingIntervalMs(ownerDoc.data());
+            if (
+              otherInterval &&
+              intervalsOverlap(newStartMs, newEndMs, otherInterval.startMs, otherInterval.endMs)
+            ) {
+              throw new ApiError(
+                409,
+                "failed-precondition",
+                "This pet already has a confirmed booking that overlaps this time.",
+              );
+            }
+          }
+        }
+
+        if (targetOpenTimesSnap) {
+          for (const slotDoc of targetOpenTimesSnap.docs) {
+            if (slotDoc.id === newSlotId) continue;
+            if (slotDoc.get("status") === "booked" && !oldRefSet.has(slotDoc.id)) {
+              throw new ApiError(
+                400,
+                "failed-precondition",
+                "This time overlaps an already booked time slot.",
+              );
+            }
+          }
+        }
+
         const newBlockedSlotIds: string[] = [];
         if (booking.status === "confirmed") {
           for (const oldSnap of oldSlotSnaps) {
@@ -2008,11 +2176,9 @@ export function createApp(deps: AppDeps): Express {
           }
           newBlockedSlotIds.push(newSlotId);
           tx.update(newSlotRef, { status: "booked", updatedAt: now });
-          if (allOpenTimesSnap) {
-            for (const slotDoc of allOpenTimesSnap.docs) {
+          if (targetOpenTimesSnap) {
+            for (const slotDoc of targetOpenTimesSnap.docs) {
               if (slotDoc.id === newSlotId) continue;
-              const sMs = toMillis(slotDoc.get("startAt"));
-              if (sMs === null || sMs < newStartMs || sMs >= newEndMs) continue;
               const status = slotDoc.get("status");
               if (status === "open" || oldRefSet.has(slotDoc.id)) {
                 tx.update(slotDoc.ref, { status: "booked", updatedAt: now });
@@ -2076,15 +2242,23 @@ export function createApp(deps: AppDeps): Express {
       const maxAgeHours = Math.max(1, Math.min(168, Math.round(rawHours)));
       const cutoffMs = nowMs() - maxAgeHours * 60 * 60_000;
 
-      const waitingSnap = await db.collection("bookings").where("status", "==", "waiting").get();
-      const stale = waitingSnap.docs.filter((d) => {
-        const createdMs = toMillis(d.get("createdAt"));
-        return createdMs !== null && createdMs <= cutoffMs;
-      });
+      const waitingSnap = await db
+        .collection("bookings")
+        .where("status", "==", "waiting")
+        .get();
+      const stale = waitingSnap.docs
+        .filter((d) => {
+          const createdMs = toMillis(d.get("createdAt"));
+          return createdMs !== null && createdMs <= cutoffMs;
+        })
+        .sort((a, b) => (toMillis(a.get("createdAt")) ?? 0) - (toMillis(b.get("createdAt")) ?? 0))
+        .slice(0, 100);
 
       const now = FieldValue.serverTimestamp();
       const notified: Array<{ ownerUid: string; bookingId: string }> = [];
+      let actuallyExpiredCount = 0;
       for (const doc of stale) {
+        let transitioned = false;
         await db.runTransaction(async (tx) => {
           const fresh = await tx.get(doc.ref);
           if (!fresh.exists || fresh.get("status") !== "waiting") return;
@@ -2096,11 +2270,13 @@ export function createApp(deps: AppDeps): Express {
             respondedAt: now,
             updatedAt: now,
           });
+          transitioned = true;
           const ownerUid = fresh.get("ownerUid");
           if (typeof ownerUid === "string" && ownerUid.length > 0) {
             notified.push({ ownerUid, bookingId: doc.id });
           }
         });
+        if (transitioned) actuallyExpiredCount += 1;
       }
 
       for (const item of notified) {
@@ -2113,17 +2289,17 @@ export function createApp(deps: AppDeps): Express {
         );
       }
 
-      if (notified.length > 0) {
+      if (actuallyExpiredCount > 0) {
         await db.collection("adminAuditLogs").doc().set({
           action: "expire_stale_requests",
           actorUid: uid,
-          expiredCount: notified.length,
+          expiredCount: actuallyExpiredCount,
           maxAgeHours,
           createdAt: now,
         });
       }
 
-      return { expiredCount: stale.length, maxAgeHours };
+      return { expiredCount: actuallyExpiredCount, maxAgeHours };
     }),
   );
 
@@ -2193,17 +2369,27 @@ export function createApp(deps: AppDeps): Express {
     "/api/exportAccountData",
     wrap(async ({ uid }) => {
       const userRef = db.collection("users").doc(uid);
-      const [userSnap, petsSnap, vouchersSnap, ownerBookingsSnap, providerBookingsSnap, lostSnap, adoptSnap, ticketsSnap] =
-        await Promise.all([
-          userRef.get(),
-          userRef.collection("pets").get(),
-          userRef.collection("vouchers").get(),
-          db.collection("bookings").where("ownerUid", "==", uid).get(),
-          db.collection("bookings").where("providerUid", "==", uid).get(),
-          db.collection("lostPets").where("reporterUid", "==", uid).get(),
-          db.collection("adoptions").where("posterUid", "==", uid).get(),
-          db.collection("supportTickets").where("reporterUid", "==", uid).get(),
-        ]);
+      const [
+        userSnap,
+        petsSnap,
+        vouchersSnap,
+        savedProvidersSnap,
+        ownerBookingsSnap,
+        providerBookingsSnap,
+        lostSnap,
+        adoptSnap,
+        ticketsSnap,
+      ] = await Promise.all([
+        userRef.get(),
+        userRef.collection("pets").limit(100).get(),
+        userRef.collection("vouchers").limit(100).get(),
+        userRef.collection("savedProviders").limit(100).get(),
+        db.collection("bookings").where("ownerUid", "==", uid).limit(250).get(),
+        db.collection("bookings").where("providerUid", "==", uid).limit(250).get(),
+        db.collection("lostPets").where("reporterUid", "==", uid).limit(100).get(),
+        db.collection("adoptions").where("posterUid", "==", uid).limit(100).get(),
+        db.collection("supportTickets").where("reporterUid", "==", uid).limit(100).get(),
+      ]);
 
       const stripPhoto = (obj: Record<string, unknown>) => {
         const copy = { ...obj };
@@ -2212,6 +2398,22 @@ export function createApp(deps: AppDeps): Express {
         }
         return copy;
       };
+      const redactProviderBooking = (id: string, obj: Record<string, unknown>) => {
+        const petSnap = (obj.petSnapshot as Record<string, unknown> | undefined) ?? {};
+        return {
+          id,
+          status: obj.status ?? "",
+          slotId: obj.slotId ?? "",
+          serviceSnapshot: obj.serviceSnapshot ?? null,
+          providerSnapshot: obj.providerSnapshot ?? null,
+          petSummary: {
+            type: petSnap.type ?? "",
+            breed: petSnap.breed ?? "",
+          },
+          createdAt: obj.createdAt ?? null,
+          updatedAt: obj.updatedAt ?? null,
+        };
+      };
 
       return {
         exportedAtIso: new Date(nowMs()).toISOString(),
@@ -2219,11 +2421,24 @@ export function createApp(deps: AppDeps): Express {
         profile: userSnap.exists ? stripPhoto(userSnap.data() as Record<string, unknown>) : null,
         pets: petsSnap.docs.map((d) => ({ id: d.id, ...stripPhoto(d.data() as Record<string, unknown>) })),
         vouchers: vouchersSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
+        savedProviders: savedProvidersSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
         ownerBookings: ownerBookingsSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
-        providerBookings: providerBookingsSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
+        providerBookings: providerBookingsSnap.docs.map((d) =>
+          redactProviderBooking(d.id, d.data() as Record<string, unknown>),
+        ),
         lostPets: lostSnap.docs.map((d) => ({ id: d.id, ...stripPhoto(d.data() as Record<string, unknown>) })),
         adoptions: adoptSnap.docs.map((d) => ({ id: d.id, ...stripPhoto(d.data() as Record<string, unknown>) })),
         supportTickets: ticketsSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
+        truncated: {
+          pets: petsSnap.size >= 100,
+          vouchers: vouchersSnap.size >= 100,
+          savedProviders: savedProvidersSnap.size >= 100,
+          ownerBookings: ownerBookingsSnap.size >= 250,
+          providerBookings: providerBookingsSnap.size >= 250,
+          lostPets: lostSnap.size >= 100,
+          adoptions: adoptSnap.size >= 100,
+          supportTickets: ticketsSnap.size >= 100,
+        },
       };
     }),
   );
@@ -2231,34 +2446,49 @@ export function createApp(deps: AppDeps): Express {
   // Phase 4: Transaction-safe loyalty points redemption into a voucher code.
   app.post(
     "/api/redeemLoyaltyPoints",
-    wrap(async ({ uid }, data) => {
+    wrap(async ({ uid, token }, data) => {
+      if (!isVerifiedUserToken(token)) {
+        throw new ApiError(
+          403,
+          "permission-denied",
+          "Please verify your email address before redeeming loyalty points.",
+        );
+      }
       const pointsInput = data.points === undefined ? 50 : data.points;
       if (
         typeof pointsInput !== "number" ||
         !Number.isInteger(pointsInput) ||
         pointsInput < 50 ||
+        pointsInput > MAX_REDEEM_POINTS ||
         pointsInput % 50 !== 0
       ) {
         throw new ApiError(
           400,
           "invalid-argument",
-          "Points must be an integer multiple of 50 (minimum 50).",
+          `Points must be an integer multiple of 50 (between 50 and ${MAX_REDEEM_POINTS}).`,
         );
       }
       const rawPoints = pointsInput;
       const discountInr = rawPoints; // 1 point = ₹1 off partner perk voucher
-      const rawIdempotencyKey =
-        typeof data.idempotencyKey === "string"
-          ? data.idempotencyKey.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64)
-          : "";
+      let rawIdempotencyKey = "";
+      if (data.idempotencyKey !== undefined && data.idempotencyKey !== null && data.idempotencyKey !== "") {
+        if (typeof data.idempotencyKey !== "string" || !IDEMPOTENCY_KEY_REGEX.test(data.idempotencyKey.trim())) {
+          throw new ApiError(
+            400,
+            "invalid-argument",
+            "idempotencyKey must be 8–64 characters using letters, numbers, '-' or '_'.",
+          );
+        }
+        rawIdempotencyKey = data.idempotencyKey.trim();
+      }
       const userRef = db.collection("users").doc(uid);
       const voucherRef = rawIdempotencyKey
         ? userRef.collection("vouchers").doc(`idem_${rawIdempotencyKey}`)
         : userRef.collection("vouchers").doc();
-      const code = `FP-${voucherRef.id.slice(-6).toUpperCase()}`;
+      const generatedCode = `FP-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
 
       let remainingPoints = 0;
-      let resolvedCode = code;
+      let resolvedCode = generatedCode;
       let resolvedPointsSpent = rawPoints;
       let resolvedDiscountInr = discountInr;
       await db.runTransaction(async (tx) => {
@@ -2269,13 +2499,25 @@ export function createApp(deps: AppDeps): Express {
         if (!userSnap.exists) {
           throw new ApiError(404, "not-found", "User profile not found.");
         }
+        const rawBalance = userSnap.get("loyaltyPoints");
         const currentPoints =
-          typeof userSnap.get("loyaltyPoints") === "number" ? userSnap.get("loyaltyPoints") : 0;
+          typeof rawBalance === "number" && Number.isInteger(rawBalance) && rawBalance >= 0
+            ? rawBalance
+            : 0;
         if (existingVoucher?.exists) {
-          resolvedCode = String(existingVoucher.get("code") ?? code);
-          resolvedPointsSpent = Number(existingVoucher.get("pointsSpent") ?? rawPoints);
+          const prevPoints = Number(existingVoucher.get("pointsSpent") ?? rawPoints);
+          if (prevPoints !== rawPoints) {
+            throw new ApiError(
+              409,
+              "already-exists",
+              "Idempotency key was already used with a different point amount.",
+            );
+          }
+          resolvedCode = String(existingVoucher.get("code") ?? generatedCode);
+          resolvedPointsSpent = prevPoints;
           resolvedDiscountInr = Number(existingVoucher.get("discountInr") ?? discountInr);
-          remainingPoints = currentPoints;
+          const storedRemaining = existingVoucher.get("remainingPointsAfter");
+          remainingPoints = typeof storedRemaining === "number" ? storedRemaining : currentPoints;
           return;
         }
         if (currentPoints < rawPoints) {
@@ -2287,15 +2529,18 @@ export function createApp(deps: AppDeps): Express {
         }
         remainingPoints = currentPoints - rawPoints;
         const now = FieldValue.serverTimestamp();
+        const expiresAt = Timestamp.fromMillis(nowMs() + 90 * 24 * 60 * 60 * 1000);
         tx.update(userRef, {
           loyaltyPoints: remainingPoints,
           updatedAt: now,
         });
         tx.set(voucherRef, {
-          code,
+          code: generatedCode,
           pointsSpent: rawPoints,
           discountInr,
+          remainingPointsAfter: remainingPoints,
           status: "active",
+          expiresAt,
           createdAt: now,
         });
       });
@@ -2394,7 +2639,7 @@ export function createApp(deps: AppDeps): Express {
       }
       const action = typeof data.action === "string" ? data.action.trim() : "";
       const collection = typeof data.collection === "string" ? data.collection.trim() : "";
-      const postId = typeof data.postId === "string" ? data.postId.trim() : "";
+      const postId = data.postId ? requireDocId(data.postId, "postId") : "";
 
       if (action && postId) {
         if (collection !== "lostPets" && collection !== "adoptions") {
@@ -2507,6 +2752,51 @@ export function createApp(deps: AppDeps): Express {
         providerRepliedAt: FieldValue.serverTimestamp(),
       });
       return { updated: true, reviewId, providerReply: reply };
+    }),
+  );
+
+  // Admin-only: Grant or revoke staff/admin custom claims by email (no local service account key needed).
+  app.post(
+    "/api/admin/setRole",
+    wrap(async ({ uid, token }, data) => {
+      if (token.email_verified !== true || token.admin !== true) {
+        throw new ApiError(403, "permission-denied", "Only verified admin accounts can manage roles.");
+      }
+      if (!setUserRoleByEmail) {
+        throw new ApiError(501, "unimplemented", "Role management is not configured on this server.");
+      }
+      const rawEmail = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+      if (!rawEmail || !rawEmail.includes("@") || rawEmail.length > 160) {
+        throw new ApiError(400, "invalid-argument", "Please enter a valid email address.");
+      }
+      const role = typeof data.role === "string" ? data.role.trim() : "";
+      if (role !== "staff" && role !== "admin" && role !== "revoke") {
+        throw new ApiError(400, "invalid-argument", "Role must be 'staff', 'admin', or 'revoke'.");
+      }
+      let result: { uid: string; email: string; role: string };
+      try {
+        result = await setUserRoleByEmail(rawEmail, role, uid);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not update role.";
+        const code = (err as { code?: string })?.code;
+        if (code === "auth/user-not-found") {
+          throw new ApiError(404, "not-found", `No Forpet account found for ${rawEmail}. Have them sign in once first.`);
+        }
+        throw new ApiError(400, "failed-precondition", msg);
+      }
+      try {
+        await db.collection("adminAuditLogs").doc().set({
+          action: "admin_set_role",
+          actorUid: uid,
+          targetUid: result.uid,
+          targetEmail: result.email,
+          role: result.role,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      } catch {
+        // Keep role change successful even if audit log write fails transiently.
+      }
+      return result;
     }),
   );
 

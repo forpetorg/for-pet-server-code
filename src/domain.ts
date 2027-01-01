@@ -4,7 +4,11 @@ export const CHANNEL_BOOKINGS = "forpet_bookings";
 export const CHANNEL_CHAT = "forpet_chat";
 export const DEFAULT_DURATION_MINUTES = 30;
 export const MAX_DURATION_MINUTES = 1440;
+export const MAX_PRICE_INR = 1_000_000;
+export const MAX_REDEEM_POINTS = 50_000;
 export const PHONE_GRACE_MS = 24 * 60 * 60 * 1000;
+export const DOC_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
+export const IDEMPOTENCY_KEY_REGEX = /^[A-Za-z0-9_-]{8,64}$/;
 
 export const ALLOWED_SERVICE_TYPES = new Set([
   "grooming",
@@ -44,6 +48,47 @@ export function requireNonEmptyString(value: unknown, fieldName: string): string
     throw new ApiError(400, "invalid-argument", `Missing or invalid ${fieldName}.`);
   }
   return value.trim();
+}
+
+export function requireDocId(value: unknown, fieldName: string): string {
+  const trimmed = requireNonEmptyString(value, fieldName);
+  if (!DOC_ID_REGEX.test(trimmed)) {
+    throw new ApiError(400, "invalid-argument", `Invalid ${fieldName} format.`);
+  }
+  return trimmed;
+}
+
+export function cleanText(value: unknown, maxLen: number): string {
+  if (typeof value !== "string") return "";
+  // Strip ASCII control chars (except newline/tab) and Unicode bidi override chars.
+  return value
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, "")
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function validatePriceInr(value: unknown): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > MAX_PRICE_INR
+  ) {
+    throw new ApiError(
+      400,
+      "failed-precondition",
+      "Service price must be a whole number between ₹1 and ₹10,00,000.",
+    );
+  }
+  return value;
+}
+
+export function isVerifiedUserToken(token: AuthTokenClaims | undefined | null): boolean {
+  if (!token) return false;
+  // Non-email providers (e.g. phone auth) don't carry an email claim.
+  if (typeof token.email !== "string" || token.email.length === 0) return true;
+  return token.email_verified === true;
 }
 
 export function isStaffToken(token: AuthTokenClaims | undefined | null): boolean {
